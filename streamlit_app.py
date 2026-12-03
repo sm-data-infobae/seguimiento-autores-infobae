@@ -153,6 +153,42 @@ def pais_sql(pais_filter, email_col="e.email_editor"):
     return f"AND UPPER(a.country) = UPPER('{pais_filter}')"
 
 
+def creaciones_cte(start_date, end_date):
+    """
+    CTE `creaciones` (note_id, email_editor, segment): quién creó cada nota del
+    período. Es el evento CREATE o, para las notas que nunca tuvieron CREATE
+    (las de scribnews no lo generan), el PRIMER SAVE dentro del período.
+    Misma definición que usan las consultas con filtro de autor.
+
+    `notas_con_create` va sin filtro de fecha a propósito: pregunta si la nota
+    tuvo un CREATE alguna vez. Con filtro de fecha, una nota creada antes del
+    período pasaría a contarse como primer guardado.
+    """
+    return f"""
+        primer_save AS (
+            SELECT note_id, email_editor, segment,
+                   ROW_NUMBER() OVER (PARTITION BY note_id ORDER BY event_timestamp) as rn
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type = 'SAVE'
+              AND DATE(event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
+        ),
+        notas_con_create AS (
+            SELECT DISTINCT note_id FROM `{TABLE_EDITORIAL}` WHERE action_type = 'CREATE'
+        ),
+        creaciones AS (
+            SELECT note_id, email_editor, segment
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type = 'CREATE'
+              AND DATE(event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
+            UNION ALL
+            SELECT ps.note_id, ps.email_editor, ps.segment
+            FROM primer_save ps
+            WHERE ps.rn = 1
+              AND NOT EXISTS (SELECT 1 FROM notas_con_create nc WHERE nc.note_id = ps.note_id)
+        )
+    """
+
+
 def sql_safe(valor):
     """
     Escapa un valor que va interpolado dentro de comillas simples en SQL.
@@ -331,12 +367,13 @@ def load_production_metrics(_client, start_date: str, end_date: str, email_filte
         """
     else:
         # Sin filtro de email: contar todos los creadores y publicadores únicos
+        # Creador = CREATE o primer SAVE de una nota sin CREATE (ver creaciones_cte)
         query_creadores = f"""
+            WITH {creaciones_cte(start_date, end_date)}
             SELECT COUNT(DISTINCT e.email_editor) as creadores_activos
-            FROM `{TABLE_EDITORIAL}` e
+            FROM creaciones e
             {join_clause}
-            WHERE e.action_type = 'CREATE'
-              AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
+            WHERE e.email_editor IS NOT NULL AND e.email_editor != ''
               {seccion_clause} {pais_clause}
         """
         query_publicadores = f"""
@@ -878,8 +915,9 @@ def load_top_creators(_client, start_date: str, end_date: str, limit: int = 10, 
             LIMIT {limit}
         """
     else:
-        # Sin filtro: mostrar todos los creadores (solo CREATE por simplicidad)
+        # Sin filtro: todos los creadores (CREATE o primer SAVE de una nota sin CREATE)
         query = f"""
+            WITH {creaciones_cte(start_date, end_date)}
             SELECT 
                 CASE 
                     WHEN LOWER(e.email_editor) = 'infobae' THEN 'Infobae (agencias)'
@@ -888,11 +926,9 @@ def load_top_creators(_client, start_date: str, end_date: str, limit: int = 10, 
                 a.country as Pais,
                 -- DISTINCT note_id: puede haber eventos CREATE duplicados por nota
                 COUNT(DISTINCT e.note_id) as notas_creadas
-            FROM `{TABLE_EDITORIAL}` e
+            FROM creaciones e
             LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)
-            WHERE e.action_type = 'CREATE'
-              AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
-              AND e.email_editor IS NOT NULL AND e.email_editor != ''
+            WHERE e.email_editor IS NOT NULL AND e.email_editor != ''
               {seccion_clause} {pais_clause}
             GROUP BY Creador, Pais
             ORDER BY notas_creadas DESC
@@ -1823,12 +1859,26 @@ def load_author_productivity(_client, start_date: str, end_date: str, email_filt
     pais_clause = pais_sql(pais_filter, "e.email_editor")
     min_notas = 1 if email_filter else 3
     
+    # Notas de cada autor según la vista elegida (sin filtro de autor).
+    # Creadas = CREATE o primer SAVE de una nota sin CREATE (ver creaciones_cte).
+    publicaciones_sql = f"""
+                SELECT note_id, email_editor, segment
+                FROM `{TABLE_EDITORIAL}`
+                WHERE action_type = 'FIRST_PUBLISH'
+                  AND DATE(event_timestamp) BETWEEN '{start_date}' AND '{end_date}'"""
     if metric_type == "created":
-        action_types = "('CREATE')"
+        base_ctes = creaciones_cte(start_date, end_date) + """,
+            base AS (SELECT note_id, email_editor, segment FROM creaciones)"""
     elif metric_type == "published":
-        action_types = "('FIRST_PUBLISH')"
+        base_ctes = f"""
+            base AS ({publicaciones_sql}
+            )"""
     else:
-        action_types = "('CREATE', 'FIRST_PUBLISH')"
+        base_ctes = creaciones_cte(start_date, end_date) + f""",
+            base AS (
+                SELECT note_id, email_editor, segment FROM creaciones
+                UNION ALL{publicaciones_sql}
+            )"""
     
     if email_filter:
         if metric_type == "published":
@@ -1973,31 +2023,40 @@ def load_author_productivity(_client, start_date: str, end_date: str, email_filt
             """
     else:
         query = f"""
-            WITH autores AS (
-                SELECT 
+            WITH {base_ctes},
+            -- Notas del autor que pasan los filtros de sección y país. De acá
+            -- salen tanto el conteo de notas como el tráfico, para que los dos
+            -- ejes del gráfico hablen de las mismas notas.
+            notas_filtradas AS (
+                SELECT DISTINCT
                     e.email_editor,
                     COALESCE(a.complete_name, e.email_editor) as autor,
                     COALESCE(a.country, 'Desconocido') as pais,
-                    COUNT(DISTINCT e.note_id) as notas
-                FROM `{TABLE_EDITORIAL}` e
+                    e.note_id
+                FROM base e
                 LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)
-                WHERE e.action_type IN {action_types}
-                  AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
-                  AND e.email_editor IS NOT NULL 
+                WHERE e.email_editor IS NOT NULL 
                   AND e.email_editor != ''
                   AND LOWER(e.email_editor) != 'infobae'
                   {seccion_clause} {pais_clause}
-                GROUP BY e.email_editor, autor, pais
+            ),
+            autores AS (
+                SELECT email_editor, autor, pais, COUNT(DISTINCT note_id) as notas
+                FROM notas_filtradas
+                GROUP BY email_editor, autor, pais
                 HAVING notas >= {min_notas}
             ),
+            -- La URL se busca en cualquier evento de la nota: el evento de
+            -- creación o primer guardado muchas veces todavía no la tiene.
+            urls_nota AS (
+                SELECT DISTINCT note_id, story_url
+                FROM `{TABLE_EDITORIAL}`
+                WHERE story_url IS NOT NULL AND story_url != ''
+            ),
             notas_autor AS (
-                SELECT DISTINCT 
-                    e.email_editor,
-                    e.story_url
-                FROM `{TABLE_EDITORIAL}` e
-                WHERE e.action_type IN {action_types}
-                  AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
-                  AND e.story_url IS NOT NULL
+                SELECT DISTINCT nf.email_editor, u.story_url
+                FROM notas_filtradas nf
+                INNER JOIN urls_nota u ON nf.note_id = u.note_id
             ),
             trafico_por_autor AS (
                 SELECT 
@@ -2155,7 +2214,7 @@ def render_kpis(kpis: dict, prev_kpis: dict):
     with st.expander("ℹ️ ¿Qué significa cada métrica?", expanded=False):
         st.markdown("""
         **Volumen de Producción:**
-        - **Creadores**: Emails únicos que crearon notas en el período (si hay filtro de autor, muestra solo ese creador)
+        - **Creadores**: Emails únicos que crearon notas en el período. Si la nota no tiene evento de creación (las de Scribnews), cuenta quien hizo el primer guardado (si hay filtro de autor, muestra solo ese creador)
         - **Publicadores**: Emails únicos que publicaron notas (si hay filtro de autor, muestra quiénes publicaron las notas de ese creador)
         - **Notas Publicadas**: Notas distintas publicadas por primera vez en el período
         - **Sesiones Únicas**: Sesiones distintas que visitaron las notas del período (una visita que recorre varias notas cuenta una sola vez)
