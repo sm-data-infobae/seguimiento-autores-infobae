@@ -37,6 +37,39 @@ SIN_AGENCIAS_ED = "AND LOWER(e.email_editor) != 'infobae'"
 SIN_AGENCIAS_GOLD = "AND LOWER(COALESCE(g.creator_email, '')) != 'infobae'"
 
 
+def _creaciones_cte(start, end):
+    """
+    CTE `creaciones` (note_id, email_editor): quién creó cada nota del período.
+    Es el evento CREATE o, para las notas que nunca tuvieron CREATE (las de
+    Scribnews no lo generan), el PRIMER SAVE dentro del período. Misma
+    definición que creaciones_cte del tablero; `notas_con_create` va sin filtro
+    de fecha a propósito (pregunta si la nota tuvo un CREATE alguna vez).
+    """
+    return f"""
+        primer_save AS (
+            SELECT note_id, email_editor,
+                   ROW_NUMBER() OVER (PARTITION BY note_id ORDER BY event_timestamp) as rn
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type = 'SAVE'
+              AND DATE(event_timestamp) BETWEEN '{start}' AND '{end}'
+        ),
+        notas_con_create AS (
+            SELECT DISTINCT note_id FROM `{TABLE_EDITORIAL}` WHERE action_type = 'CREATE'
+        ),
+        creaciones AS (
+            SELECT note_id, email_editor
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type = 'CREATE'
+              AND DATE(event_timestamp) BETWEEN '{start}' AND '{end}'
+            UNION ALL
+            SELECT ps.note_id, ps.email_editor
+            FROM primer_save ps
+            WHERE ps.rn = 1
+              AND NOT EXISTS (SELECT 1 FROM notas_con_create nc WHERE nc.note_id = ps.note_id)
+        )
+    """
+
+
 @st.cache_resource
 def get_bigquery_client():
     try:
@@ -120,13 +153,21 @@ def _df(client, query) -> pd.DataFrame:
 
 def _production(client, start, end) -> dict:
     query = f"""
+        WITH {_creaciones_cte(start, end)},
+        actividad AS (
+            SELECT 'CREATE' as action_type, email_editor, note_id FROM creaciones
+            UNION ALL
+            SELECT 'FIRST_PUBLISH', email_editor, note_id
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type = 'FIRST_PUBLISH'
+              AND DATE(event_timestamp) BETWEEN '{start}' AND '{end}'
+        )
         SELECT
             COUNT(DISTINCT IF(e.action_type = 'CREATE', e.email_editor, NULL)) as creadores,
             COUNT(DISTINCT IF(e.action_type = 'FIRST_PUBLISH', e.email_editor, NULL)) as publicadores,
             COUNT(DISTINCT IF(e.action_type = 'FIRST_PUBLISH', e.note_id, NULL)) as notas
-        FROM `{TABLE_EDITORIAL}` e
-        WHERE e.action_type IN ('CREATE', 'FIRST_PUBLISH')
-          AND DATE(e.event_timestamp) BETWEEN '{start}' AND '{end}'
+        FROM actividad e
+        WHERE e.email_editor IS NOT NULL AND e.email_editor != ''
           {SIN_AGENCIAS_ED}
     """
     df = _df(client, query)
@@ -228,15 +269,25 @@ def _daily_visitas(client, start, end) -> list:
 
 def _top_authors(client, start, end, action, limit=10) -> list:
     nombre = 'Publicador' if action == 'FIRST_PUBLISH' else 'Creador'
+    if action == 'CREATE':
+        # Creador = CREATE o primer SAVE de una nota sin CREATE
+        con = f"WITH {_creaciones_cte(start, end)}"
+        origen = "creaciones e"
+        filtro = "WHERE 1=1"
+    else:
+        con = ""
+        origen = f"`{TABLE_EDITORIAL}` e"
+        filtro = (f"WHERE e.action_type = '{action}' "
+                  f"AND DATE(e.event_timestamp) BETWEEN '{start}' AND '{end}'")
     query = f"""
+        {con}
         SELECT
             COALESCE(a.complete_name, e.email_editor) as nombre,
             a.country as pais,
             COUNT(DISTINCT e.note_id) as notas
-        FROM `{TABLE_EDITORIAL}` e
+        FROM {origen}
         LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)
-        WHERE e.action_type = '{action}'
-          AND DATE(e.event_timestamp) BETWEEN '{start}' AND '{end}'
+        {filtro}
           AND e.email_editor IS NOT NULL AND e.email_editor != ''
           {SIN_AGENCIAS_ED}
         GROUP BY nombre, pais
@@ -301,15 +352,22 @@ def _section_country(client, start, end) -> list:
 
 def _countries_production(client, start, end) -> list:
     query = f"""
+        WITH {_creaciones_cte(start, end)},
+        actividad AS (
+            SELECT 'CREATE' as action_type, email_editor, note_id FROM creaciones
+            UNION ALL
+            SELECT 'FIRST_PUBLISH', email_editor, note_id
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type = 'FIRST_PUBLISH'
+              AND DATE(event_timestamp) BETWEEN '{start}' AND '{end}'
+        )
         SELECT UPPER(a.country) as pais,
             COUNT(DISTINCT IF(e.action_type = 'CREATE', e.email_editor, NULL)) as creadores,
             COUNT(DISTINCT IF(e.action_type = 'FIRST_PUBLISH', e.email_editor, NULL)) as publicadores,
             COUNT(DISTINCT IF(e.action_type = 'FIRST_PUBLISH', e.note_id, NULL)) as notas
-        FROM `{TABLE_EDITORIAL}` e
+        FROM actividad e
         INNER JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)
-        WHERE e.action_type IN ('CREATE', 'FIRST_PUBLISH')
-          AND DATE(e.event_timestamp) BETWEEN '{start}' AND '{end}'
-          AND a.country IS NOT NULL AND a.country != ''
+        WHERE a.country IS NOT NULL AND a.country != ''
           {SIN_AGENCIAS_ED}
         GROUP BY pais
         ORDER BY notas DESC
@@ -360,17 +418,16 @@ def _countries_traffic(client, start, end) -> dict:
 
 def _countries_top_creators(client, start, end, per_country=3) -> dict:
     query = f"""
+        WITH {_creaciones_cte(start, end)}
         SELECT pais, nombre, notas FROM (
             SELECT UPPER(a.country) as pais,
                    COALESCE(a.complete_name, e.email_editor) as nombre,
                    COUNT(DISTINCT e.note_id) as notas,
                    ROW_NUMBER() OVER (PARTITION BY UPPER(a.country)
                                       ORDER BY COUNT(DISTINCT e.note_id) DESC) as rn
-            FROM `{TABLE_EDITORIAL}` e
+            FROM creaciones e
             INNER JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)
-            WHERE e.action_type = 'CREATE'
-              AND DATE(e.event_timestamp) BETWEEN '{start}' AND '{end}'
-              AND a.country IS NOT NULL AND a.country != ''
+            WHERE a.country IS NOT NULL AND a.country != ''
               AND LOWER(e.email_editor) != 'infobae'
             GROUP BY pais, nombre
         )
