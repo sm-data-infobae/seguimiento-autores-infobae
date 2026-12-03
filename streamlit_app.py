@@ -138,7 +138,7 @@ def run_parallel(tasks: dict, max_workers: int = 8) -> dict:
 SIN_ASIGNAR = "— Sin asignar —"
 
 
-def pais_sql(pais_filter, email_col="e.email_editor"):
+def pais_sql(pais_filter, email_col="e.email_editor", alias="a"):
     """
     Cláusula SQL del filtro de país. Con SIN_ASIGNAR devuelve los editores sin
     fila en la tabla de autores, excluyendo los usuarios de sistema (agencias,
@@ -148,9 +148,9 @@ def pais_sql(pais_filter, email_col="e.email_editor"):
     if not pais_filter:
         return ""
     if pais_filter == SIN_ASIGNAR:
-        return (f"AND a.email IS NULL AND LOWER({email_col}) NOT IN "
+        return (f"AND {alias}.email IS NULL AND LOWER({email_col}) NOT IN "
                 "('infobae', 'scribnews', 'infobae middleware')")
-    return f"AND UPPER(a.country) = UPPER('{pais_filter}')"
+    return f"AND UPPER({alias}.country) = UPPER('{pais_filter}')"
 
 
 def creaciones_cte(start_date, end_date):
@@ -1124,8 +1124,10 @@ def load_section_stats(_client, start_date: str, end_date: str, email_filter: st
     """
     seccion_clause_editorial = f"AND ed.segment = '{seccion_filter}'" if seccion_filter else ""
     seccion_clause_gold = f"AND g.section = '{seccion_filter}'" if seccion_filter else ""
-    pais_clause_editorial = f"AND UPPER(a1.country) = UPPER('{pais_filter}')" if pais_filter else ""
-    pais_clause_gold = f"AND UPPER(a2.country) = UPPER('{pais_filter}')" if pais_filter else ""
+    # pais_sql resuelve también la opción "Sin asignar" (autores que no están
+    # en la tabla de autores); armando la cláusula a mano la tabla quedaba vacía.
+    pais_clause_editorial = pais_sql(pais_filter, "ed.email_editor", alias="a1")
+    pais_clause_gold = pais_sql(pais_filter, "g.creator_email", alias="a2")
     join_editorial = f"LEFT JOIN `{TABLE_AUTHORS}` a1 ON LOWER(ed.email_editor) = LOWER(a1.email)" if pais_filter else ""
     join_gold = f"LEFT JOIN `{TABLE_AUTHORS}` a2 ON LOWER(g.creator_email) = LOWER(a2.email)" if pais_filter else ""
     
