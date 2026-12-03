@@ -6,6 +6,7 @@ secondaryBackgroundColor = "#FFFFFF"
 textColor = "#1A1A1A"
 font = "sans serif"
 
-
-
-
+[client]
+# El menu automatico de paginas mostraba "streamlit app" y repetia el Brief
+# mensual: la navegacion queda en los enlaces propios del sidebar.
+showSidebarNavigation = false
