@@ -189,6 +189,33 @@ def creaciones_cte(start_date, end_date):
     """
 
 
+def pais_creador_sql(pais_filter, ev="e", alias="ac"):
+    """
+    Filtro de país por el CREADOR de la nota, para consultas que parten de un
+    evento editorial (por ejemplo FIRST_PUBLISH, cuyo email es el del publicador).
+    Devuelve (cte, join, clausula); los tres vacíos si no hay filtro de país.
+
+    El creador es el del evento CREATE o, si la nota no tiene, el del primer
+    SAVE: la misma definición que trae `creator_email` en la tabla de tráfico,
+    así las notas y el tráfico quedan filtrados por el mismo país.
+    """
+    if not pais_filter:
+        return "", "", ""
+    cte = f"""
+        creador_nota AS (
+            SELECT note_id,
+                   ARRAY_AGG(email_editor IGNORE NULLS
+                             ORDER BY IF(action_type = 'CREATE', 0, 1), event_timestamp
+                             LIMIT 1)[SAFE_OFFSET(0)] as creador_email
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type IN ('CREATE', 'SAVE')
+            GROUP BY note_id
+        )"""
+    join = (f"LEFT JOIN creador_nota cn ON {ev}.note_id = cn.note_id "
+            f"LEFT JOIN `{TABLE_AUTHORS}` {alias} ON LOWER(cn.creador_email) = LOWER({alias}.email)")
+    return cte, join, pais_sql(pais_filter, "cn.creador_email", alias=alias)
+
+
 def sql_safe(valor):
     """
     Escapa un valor que va interpolado dentro de comillas simples en SQL.
@@ -230,6 +257,10 @@ def load_production_metrics(_client, start_date: str, end_date: str, email_filte
     pais_clause = pais_sql(pais_filter, "e.email_editor")
     join_clause = f"LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)" if pais_filter else ""
     
+    # Publicadores y notas se filtran por el país del creador de la nota
+    cte_creador, join_creador, pais_creador = pais_creador_sql(pais_filter, "e")
+    with_creador = f"WITH {cte_creador}" if cte_creador else ""
+
     creadores = 0
     publicadores = 0
     notas = 0
@@ -377,20 +408,22 @@ def load_production_metrics(_client, start_date: str, end_date: str, email_filte
               {seccion_clause} {pais_clause}
         """
         query_publicadores = f"""
+            {with_creador}
             SELECT COUNT(DISTINCT e.email_editor) as publicadores_activos
             FROM `{TABLE_EDITORIAL}` e
-            {join_clause}
+            {join_creador}
             WHERE e.action_type = 'FIRST_PUBLISH'
               AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
-              {seccion_clause} {pais_clause}
+              {seccion_clause} {pais_creador}
         """
         query_notas = f"""
+            {with_creador}
             SELECT COUNT(DISTINCT e.note_id) as notas_publicadas
             FROM `{TABLE_EDITORIAL}` e
-            {join_clause}
+            {join_creador}
             WHERE e.action_type = 'FIRST_PUBLISH'
               AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
-              {seccion_clause} {pais_clause}
+              {seccion_clause} {pais_creador}
         """
         
         def fetch_creadores():
@@ -805,7 +838,11 @@ def load_top_publishers(_client, start_date: str, end_date: str, limit: int = 10
             LIMIT {limit}
         """
     else:
+        # Con país elegido: quiénes publicaron las notas creadas en ese país
+        cte_creador, join_creador, pais_clause = pais_creador_sql(pais_filter, "e")
+        with_creador = f"WITH {cte_creador}" if cte_creador else ""
         query = f"""
+            {with_creador}
             SELECT 
                 CASE 
                     WHEN LOWER(e.email_editor) = 'infobae' THEN 'Infobae (agencias)'
@@ -817,6 +854,7 @@ def load_top_publishers(_client, start_date: str, end_date: str, limit: int = 10
                 COUNT(DISTINCT e.note_id) as notas_publicadas
             FROM `{TABLE_EDITORIAL}` e
             LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)
+            {join_creador}
             WHERE e.action_type = 'FIRST_PUBLISH'
               AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
               AND e.email_editor IS NOT NULL AND e.email_editor != ''
@@ -948,8 +986,11 @@ def load_daily_evolution(_client, start_date: str, end_date: str, metric: str = 
     TABLE_SILVER = "data-prod-454014.Silver.GA4_productivity_cleaned"
     seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
     seccion_clause_gold = f"AND g.section = '{seccion_filter}'" if seccion_filter else ""
-    pais_clause = pais_sql(pais_filter, "e.email_editor")
-    join_clause = f"LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)" if pais_filter else ""
+    # Tráfico: país del creador según la tabla de tráfico. Notas: país del
+    # creador según la actividad editorial (misma definición).
+    pais_clause = pais_sql(pais_filter, "g.creator_email")
+    cte_creador, join_creador, pais_creador = pais_creador_sql(pais_filter, "e")
+    with_creador = f"WITH {cte_creador}" if cte_creador else ""
     
     if metric == 'notas':
         if email_filter:
@@ -991,11 +1032,12 @@ def load_daily_evolution(_client, start_date: str, end_date: str, metric: str = 
             """
         else:
             query = f"""
+                {with_creador}
                 SELECT DATE(e.event_timestamp) as fecha, COUNT(DISTINCT e.note_id) as valor
-                FROM `{TABLE_EDITORIAL}` e {join_clause}
+                FROM `{TABLE_EDITORIAL}` e {join_creador}
                 WHERE e.action_type = 'FIRST_PUBLISH'
                   AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
-                  {seccion_clause} {pais_clause}
+                  {seccion_clause} {pais_creador}
                 GROUP BY fecha ORDER BY fecha
             """
     elif metric == 'users':
@@ -1126,9 +1168,10 @@ def load_section_stats(_client, start_date: str, end_date: str, email_filter: st
     seccion_clause_gold = f"AND g.section = '{seccion_filter}'" if seccion_filter else ""
     # pais_sql resuelve también la opción "Sin asignar" (autores que no están
     # en la tabla de autores); armando la cláusula a mano la tabla quedaba vacía.
-    pais_clause_editorial = pais_sql(pais_filter, "ed.email_editor", alias="a1")
+    # Notas y tráfico por el país del CREADOR de la nota.
+    cte_creador, join_editorial, pais_clause_editorial = pais_creador_sql(pais_filter, "ed", alias="a1")
+    cte_creador = f"{cte_creador}," if cte_creador else ""
     pais_clause_gold = pais_sql(pais_filter, "g.creator_email", alias="a2")
-    join_editorial = f"LEFT JOIN `{TABLE_AUTHORS}` a1 ON LOWER(ed.email_editor) = LOWER(a1.email)" if pais_filter else ""
     join_gold = f"LEFT JOIN `{TABLE_AUTHORS}` a2 ON LOWER(g.creator_email) = LOWER(a2.email)" if pais_filter else ""
     
     if email_filter:
@@ -1230,7 +1273,8 @@ def load_section_stats(_client, start_date: str, end_date: str, email_filter: st
         """
     else:
         query = f"""
-            WITH editorial_stats AS (
+            WITH {cte_creador}
+            editorial_stats AS (
                 SELECT 
                     ed.segment as seccion,
                     COUNT(DISTINCT ed.note_id) as notas,
@@ -1289,8 +1333,9 @@ def load_geo_data(_client, start_date: str, end_date: str, email_filter: str = N
     KPIs 30 veces más chicos.
     """
     seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
-    pais_clause = pais_sql(pais_filter, "e.email_editor")
-    join_authors = f"LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)" if pais_filter else ""
+    # País del CREADOR de la nota (con filtro de autor el país no aplica)
+    cte_creador, join_authors, pais_clause = pais_creador_sql(None if email_filter else pais_filter, "e")
+    cte_creador = f"{cte_creador}," if cte_creador else ""
 
     if email_filter:
         notas_usuario_cte = f"""
@@ -1337,7 +1382,7 @@ def load_geo_data(_client, start_date: str, end_date: str, email_filter: str = N
         note_filter = ""
     
     query = f"""
-        WITH {notas_usuario_cte}
+        WITH {notas_usuario_cte} {cte_creador}
         urls_filtradas AS (
             SELECT DISTINCT e.story_url
             FROM `{TABLE_EDITORIAL}` e
@@ -1708,8 +1753,9 @@ def load_source_efficiency(_client, start_date: str, end_date: str, email_filter
     Usa lógica de PRIMER_SAVE como creador.
     """
     seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
-    pais_clause = pais_sql(pais_filter, "e.email_editor")
-    join_authors = f"LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)" if pais_filter else ""
+    # País del CREADOR de la nota
+    cte_creador, join_authors, pais_clause = pais_creador_sql(pais_filter, "e")
+    cte_creador = f"{cte_creador}," if cte_creador else ""
     
     if email_filter:
         email_cte = f"""
@@ -1799,7 +1845,8 @@ def load_source_efficiency(_client, start_date: str, end_date: str, email_filter
         """
     else:
         query = f"""
-            WITH notas_por_fuente AS (
+            WITH {cte_creador}
+            notas_por_fuente AS (
                 SELECT 
                     e.note_id,
                     e.story_url,
@@ -2217,7 +2264,7 @@ def render_kpis(kpis: dict, prev_kpis: dict):
         st.markdown("""
         **Volumen de Producción:**
         - **Creadores**: Emails únicos que crearon notas en el período. Si la nota no tiene evento de creación (las de Scribnews), cuenta quien hizo el primer guardado (si hay filtro de autor, muestra solo ese creador)
-        - **Publicadores**: Emails únicos que publicaron notas (si hay filtro de autor, muestra quiénes publicaron las notas de ese creador)
+        - **Publicadores**: Emails únicos que publicaron notas (si hay filtro de autor, muestra quiénes publicaron las notas de ese creador; si hay filtro de país, quiénes publicaron las notas creadas en ese país)
         - **Notas Publicadas**: Notas distintas publicadas por primera vez en el período
         - **Sesiones Únicas**: Sesiones distintas que visitaron las notas del período (una visita que recorre varias notas cuenta una sola vez)
         - **Usuarios Únicos**: Personas distintas que visitaron las notas del período
@@ -2986,7 +3033,10 @@ def main():
             "País del autor",
             options=pais_options,
             index=0,
-            key="pais_filter"
+            key="pais_filter",
+            help="Filtra por el país de quien creó la nota (o de quien hizo el "
+                 "primer guardado, si la nota viene de Scribnews). Una nota creada "
+                 "en México y publicada por un editor de Argentina cuenta para México."
         )
         
         selected_section = st.selectbox(
