@@ -2660,13 +2660,13 @@ def render_author_scatter(_client, start_date: str, end_date: str, email_filter:
     with col_info:
         # Descripciones dinámicas según si hay filtro de email
         if email_filter and metric_type == "published":
-            description = "Muestra **quién publicó** las notas del usuario seleccionado"
+            description = "Muestra <b>quién publicó</b> las notas del usuario seleccionado"
         elif metric_type == "created":
-            description = "Muestra autores según las notas que **crearon**"
+            description = "Muestra autores según las notas que <b>crearon</b>"
         elif metric_type == "published":
-            description = "Muestra autores según las notas que **publicaron**"
+            description = "Muestra autores según las notas que <b>publicaron</b>"
         else:
-            description = "Muestra autores según las notas en las que **crearon o publicaron**"
+            description = "Muestra autores según las notas en las que <b>crearon o publicaron</b>"
         
         st.markdown(f"""
             <p style='color: #6B7280; font-size: 0.8rem; margin-top: 25px;'>
@@ -2684,7 +2684,7 @@ def render_author_scatter(_client, start_date: str, end_date: str, email_filter:
     # Labels dinámicos según la métrica y si hay filtro
     if email_filter and metric_type == "published":
         x_label = "Notas Publicadas (del usuario)"
-        point_description = "Cada punto representa un **publicador** de las notas del usuario seleccionado."
+        point_description = "Cada punto representa un <b>publicador</b> de las notas del usuario seleccionado."
     else:
         x_label_map = {
             "created": "Notas Creadas",
