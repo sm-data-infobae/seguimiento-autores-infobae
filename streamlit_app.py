@@ -2505,6 +2505,12 @@ def render_temporal_zone(client, start_date: str, end_date: str, email_filter: s
         )
     )
     
+    # Con pocos valores (un autor, pocas notas por día) Plotly pone marcas en
+    # 0,5 / 1,5 / 2,5 que, sin decimales, se leen como números repetidos.
+    # Si el máximo es chico, el eje va de a enteros.
+    if daily_data['valor'].max() <= 10:
+        fig.update_yaxes(dtick=1, rangemode='tozero')
+
     st.plotly_chart(fig, use_container_width=True)
     
     # Indicador de tendencia con explicación
