@@ -1804,7 +1804,9 @@ def load_source_efficiency(_client, start_date: str, end_date: str, email_filter
         query = f"""
             WITH {email_cte}
             notas_por_fuente AS (
-                SELECT 
+                -- DISTINCT: hay eventos FIRST_PUBLISH repetidos por nota y cada
+                -- repeticion sumaba otra vez el trafico de la nota
+                SELECT DISTINCT 
                     e.note_id,
                     e.story_url,
                     CASE 
@@ -1847,7 +1849,9 @@ def load_source_efficiency(_client, start_date: str, end_date: str, email_filter
         query = f"""
             WITH {cte_creador}
             notas_por_fuente AS (
-                SELECT 
+                -- DISTINCT: hay eventos FIRST_PUBLISH repetidos por nota y cada
+                -- repeticion sumaba otra vez el trafico de la nota
+                SELECT DISTINCT 
                     e.note_id,
                     e.story_url,
                     CASE 

@@ -444,7 +444,7 @@ def _countries_top_creators(client, start, end, per_country=3) -> dict:
 def _sources(client, start, end) -> list:
     query = f"""
         WITH notas_por_fuente AS (
-            SELECT e.note_id, e.story_url,
+            SELECT DISTINCT e.note_id, e.story_url,
                 CASE
                     WHEN LOWER(e.email_editor) = 'infobae' THEN 'Agencias'
                     WHEN LOWER(COALESCE(e.source, '')) LIKE '%scribnews%' THEN 'Scribnews'
