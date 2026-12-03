@@ -2351,8 +2351,29 @@ def render_impact_zone(top_publishers: pd.DataFrame, top_creators: pd.DataFrame,
         st.info("Datos geográficos no disponibles")
 
 
+def fill_missing_days(daily_data: pd.DataFrame, start_date: str, end_date: str, ultima_fecha=None) -> pd.DataFrame:
+    """
+    Completa con valor 0 los días del rango que no vinieron en la consulta.
+    El relleno llega hasta el último día con datos cargados (o hasta el último
+    día que trajo la consulta, si ese es posterior), nunca más allá del rango.
+    """
+    inicio = pd.Timestamp(start_date)
+    fin = pd.Timestamp(end_date)
+    ultimo_con_valor = pd.Timestamp(daily_data['fecha'].max())
+    if ultima_fecha is not None:
+        fin = min(fin, max(pd.Timestamp(ultima_fecha), ultimo_con_valor))
+    else:
+        fin = min(fin, ultimo_con_valor)
+    if fin < inicio:
+        return daily_data
+    dias = pd.date_range(inicio, fin, freq='D')
+    serie = daily_data.assign(fecha=pd.to_datetime(daily_data['fecha']).dt.tz_localize(None)).set_index('fecha')['valor']
+    serie = serie[~serie.index.duplicated()].reindex(dias, fill_value=0)
+    return pd.DataFrame({'fecha': serie.index, 'valor': serie.astype(float).values})
+
+
 @_fragment
-def render_temporal_zone(client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None):
+def render_temporal_zone(client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, ultima_fecha=None):
     """Renderiza la Zona Temporal con línea de tendencia."""
     
     st.markdown('<div class="section-title">📈 Evolución Temporal</div>', unsafe_allow_html=True)
@@ -2378,7 +2399,18 @@ def render_temporal_zone(client, start_date: str, end_date: str, email_filter: s
     
     daily_data = load_daily_evolution(client, start_date, end_date, metric_options[selected_metric], email_filter, seccion_filter, pais_filter)
     
-    if daily_data.empty or len(daily_data) < 2:
+    if daily_data.empty:
+        st.warning("No hay suficientes datos temporales")
+        return
+
+    # Notas publicadas: los días sin notas se dibujan en cero, así la línea y
+    # la tendencia reflejan el período completo y no solo los días con notas.
+    # Se rellena hasta el último día con datos cargados (no hasta el final del
+    # rango) para no inventar ceros en días que todavía no se procesaron.
+    if metric_options[selected_metric] == 'notas':
+        daily_data = fill_missing_days(daily_data, start_date, end_date, ultima_fecha)
+
+    if len(daily_data) < 2:
         st.warning("No hay suficientes datos temporales")
         return
     
@@ -3015,7 +3047,7 @@ def main():
     render_impact_zone(top_publishers, top_creators, geo_df)
     
     st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
-    render_temporal_zone(client, start_str, end_str, email_filter, seccion_filter, pais_filter)
+    render_temporal_zone(client, start_str, end_str, email_filter, seccion_filter, pais_filter, ultima_fecha=ultima_fecha_date)
     
     st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
     render_section_analysis(section_stats)
