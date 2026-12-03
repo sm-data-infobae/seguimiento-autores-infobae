@@ -1556,17 +1556,47 @@ def get_last_data_date(_client) -> tuple:
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_filter_options(_client, start_date: str, end_date: str) -> dict:
     """Carga opciones para filtros (emails de creadores/publicadores y secciones)."""
+    # Autores activos del período: quien creó (CREATE), quien publicó
+    # (FIRST_PUBLISH) y quien hizo el PRIMER SAVE de una nota sin CREATE.
+    # Las notas de scribnews no generan evento CREATE, así que sin esta última
+    # pata un autor que solo escribe en scribnews y no publica no aparecía en
+    # el desplegable (nov-2026: 24 autores, 1.056 notas). Es la misma regla de
+    # "creador" que usan las queries con filtro de autor.
+    autores_activos_cte = f"""
+        primer_save AS (
+            SELECT note_id, email_editor,
+                   ROW_NUMBER() OVER (PARTITION BY note_id ORDER BY event_timestamp) as rn
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type = 'SAVE'
+              AND DATE(event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
+        ),
+        notas_con_create AS (
+            SELECT DISTINCT note_id FROM `{TABLE_EDITORIAL}` WHERE action_type = 'CREATE'
+        ),
+        autores_activos AS (
+            SELECT DISTINCT email_editor
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type IN ('CREATE', 'FIRST_PUBLISH')
+              AND DATE(event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
+              AND email_editor IS NOT NULL AND email_editor != ''
+            UNION DISTINCT
+            SELECT DISTINCT ps.email_editor
+            FROM primer_save ps
+            WHERE ps.rn = 1
+              AND ps.email_editor IS NOT NULL AND ps.email_editor != ''
+              AND NOT EXISTS (SELECT 1 FROM notas_con_create nc WHERE nc.note_id = ps.note_id)
+        )
+    """
+
     # Emails de creadores y publicadores con nombres (LEFT JOIN con autores)
     query_emails = f"""
-        SELECT DISTINCT 
+        WITH {autores_activos_cte}
+        SELECT DISTINCT
             e.email_editor,
             COALESCE(a.complete_name, e.email_editor) as display_name,
             a.country
-        FROM `{TABLE_EDITORIAL}` e
+        FROM autores_activos e
         LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)
-        WHERE e.action_type IN ('CREATE', 'FIRST_PUBLISH')
-          AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
-          AND e.email_editor IS NOT NULL AND e.email_editor != ''
         ORDER BY display_name
     """
     
@@ -1582,15 +1612,10 @@ def load_filter_options(_client, start_date: str, end_date: str) -> dict:
     
     # Países únicos desde la tabla de autores
     query_paises = f"""
+        WITH {autores_activos_cte}
         SELECT DISTINCT a.country
         FROM `{TABLE_AUTHORS}` a
-        INNER JOIN (
-            SELECT DISTINCT email_editor
-            FROM `{TABLE_EDITORIAL}`
-            WHERE action_type IN ('CREATE', 'FIRST_PUBLISH')
-              AND DATE(event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
-              AND email_editor IS NOT NULL AND email_editor != ''
-        ) e ON LOWER(a.email) = LOWER(e.email_editor)
+        INNER JOIN autores_activos e ON LOWER(a.email) = LOWER(e.email_editor)
         WHERE a.country IS NOT NULL AND a.country != ''
         ORDER BY a.country
     """
