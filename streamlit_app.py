@@ -264,11 +264,25 @@ VISTA_CREADORES = "creadores"
 SCRIBNEWS_SIN_AUTOR = "scribnews-sin-autor|"
 NOMBRE_SCRIBNEWS_SIN_AUTOR = "Autor Scribnews no identificado"
 
+# URL de cada nota: la de su publicación (o la última conocida). El filtro por
+# persona cruza el tráfico por URL, y el evento con el que se identifica al
+# creador muchas veces todavía no la tiene.
+_URL_NOTA = f"""(
+    SELECT note_id,
+           ARRAY_AGG(story_url ORDER BY IF(action_type = 'FIRST_PUBLISH', 0, 1),
+                                        event_timestamp DESC LIMIT 1)[SAFE_OFFSET(0)] AS story_url
+    FROM `{TABLE_EDITORIAL}`
+    WHERE story_url IS NOT NULL
+    GROUP BY note_id
+)"""
+
 _EDITORIAL_SCRIBNEWS_SINTETICO = f"""
     SELECT s.* REPLACE (
         'CREATE' AS action_type,
         COALESCE(x.user_email,
-                 CONCAT('{SCRIBNEWS_SIN_AUTOR}', LOWER(COALESCE(a.country, 'sin pais')))) AS email_editor
+                 CONCAT('{SCRIBNEWS_SIN_AUTOR}', LOWER(COALESCE(a.country, 'sin pais')))) AS email_editor,
+        -- El primer guardado suele no tener URL todavía (13% de las notas).
+        COALESCE(u.story_url, s.story_url) AS story_url
     )
     FROM (
         SELECT * FROM `{TABLE_EDITORIAL}`
@@ -289,13 +303,18 @@ _EDITORIAL_SCRIBNEWS_SINTETICO = f"""
         WHERE note_id IS NOT NULL
         GROUP BY note_id
     ) x ON s.note_id = x.note_id
+    LEFT JOIN {_URL_NOTA} u ON s.note_id = u.note_id
 """
 
 # Actividad editorial: igual a la tabla, salvo que cada nota de Scribnews
-# tiene un único CREATE a nombre de quien la exportó (o del pseudo-autor).
+# tiene un único CREATE a nombre de quien la exportó (o del pseudo-autor), y
+# que a los CREATE sin URL (4% en Composer) se les completa la de la nota.
 _EDITORIAL_CREADORES = f"""(
-    SELECT * FROM `{TABLE_EDITORIAL}`
-    WHERE NOT (source = 'scribnews' AND action_type = 'CREATE')
+    SELECT e.* REPLACE (
+        IF(e.action_type = 'CREATE', COALESCE(e.story_url, uc.story_url), e.story_url) AS story_url)
+    FROM `{TABLE_EDITORIAL}` e
+    LEFT JOIN {_URL_NOTA} uc ON e.action_type = 'CREATE' AND e.note_id = uc.note_id
+    WHERE NOT (e.source = 'scribnews' AND e.action_type = 'CREATE')
     UNION ALL
     {_EDITORIAL_SCRIBNEWS_SINTETICO}
 )"""
