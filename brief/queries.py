@@ -299,6 +299,22 @@ def _top_authors(client, start, end, action, limit=10) -> list:
              'notas': int(r['notas']), 'rol': nombre} for _, r in df.iterrows()]
 
 
+# Creador de cada nota: el del evento CREATE o, si la nota no tiene, el del
+# primer SAVE de toda su historia. Misma definición que pais_creador_sql del
+# tablero y que creator_email en la tabla de tráfico, así las notas por país
+# del Brief dan lo mismo que el tablero con el filtro de país.
+CREADOR_NOTA_CTE = f"""
+        creador_nota AS (
+            SELECT note_id,
+                   ARRAY_AGG(email_editor IGNORE NULLS
+                             ORDER BY IF(action_type = 'CREATE', 0, 1), event_timestamp
+                             LIMIT 1)[SAFE_OFFSET(0)] as creador_email
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type IN ('CREATE', 'SAVE')
+            GROUP BY note_id
+        )"""
+
+
 def _sections(client, start, end) -> list:
     query = f"""
         WITH editorial_stats AS (
@@ -332,13 +348,15 @@ def _sections(client, start, end) -> list:
 
 
 def _section_country(client, start, end) -> list:
-    """Notas por sección × país de la redacción (para el cruce de secciones cross)."""
+    """Notas por sección × país del creador (para el cruce de secciones cross)."""
     query = f"""
+        WITH {CREADOR_NOTA_CTE}
         SELECT e.segment as seccion,
-               COALESCE(a.country, 'SIN ASIGNAR') as pais,
+               COALESCE(UPPER(a.country), 'SIN ASIGNAR') as pais,
                COUNT(DISTINCT e.note_id) as notas
         FROM `{TABLE_EDITORIAL}` e
-        LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)
+        LEFT JOIN creador_nota cn ON e.note_id = cn.note_id
+        LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(cn.creador_email) = LOWER(a.email)
         WHERE e.action_type = 'FIRST_PUBLISH'
           AND DATE(e.event_timestamp) BETWEEN '{start}' AND '{end}'
           AND e.segment IS NOT NULL AND e.segment != ''
@@ -351,25 +369,40 @@ def _section_country(client, start, end) -> list:
 
 
 def _countries_production(client, start, end) -> list:
+    """
+    Producción por país. El país es siempre el del CREADOR de la nota, igual
+    que el filtro de país del tablero: `notas` son las publicadas en el mes
+    que creó alguien de ese país y `publicadores` quienes las publicaron.
+    """
     query = f"""
         WITH {_creaciones_cte(start, end)},
-        actividad AS (
-            SELECT 'CREATE' as action_type, email_editor, note_id FROM creaciones
-            UNION ALL
-            SELECT 'FIRST_PUBLISH', email_editor, note_id
-            FROM `{TABLE_EDITORIAL}`
-            WHERE action_type = 'FIRST_PUBLISH'
-              AND DATE(event_timestamp) BETWEEN '{start}' AND '{end}'
+        {CREADOR_NOTA_CTE},
+        creadores_pais AS (
+            SELECT UPPER(a.country) as pais, COUNT(DISTINCT e.email_editor) as creadores
+            FROM creaciones e
+            INNER JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)
+            WHERE a.country IS NOT NULL AND a.country != ''
+              {SIN_AGENCIAS_ED}
+            GROUP BY pais
+        ),
+        notas_pais AS (
+            SELECT UPPER(a.country) as pais,
+                COUNT(DISTINCT e.email_editor) as publicadores,
+                COUNT(DISTINCT e.note_id) as notas
+            FROM `{TABLE_EDITORIAL}` e
+            INNER JOIN creador_nota cn ON e.note_id = cn.note_id
+            INNER JOIN `{TABLE_AUTHORS}` a ON LOWER(cn.creador_email) = LOWER(a.email)
+            WHERE e.action_type = 'FIRST_PUBLISH'
+              AND DATE(e.event_timestamp) BETWEEN '{start}' AND '{end}'
+              AND a.country IS NOT NULL AND a.country != ''
+            GROUP BY pais
         )
-        SELECT UPPER(a.country) as pais,
-            COUNT(DISTINCT IF(e.action_type = 'CREATE', e.email_editor, NULL)) as creadores,
-            COUNT(DISTINCT IF(e.action_type = 'FIRST_PUBLISH', e.email_editor, NULL)) as publicadores,
-            COUNT(DISTINCT IF(e.action_type = 'FIRST_PUBLISH', e.note_id, NULL)) as notas
-        FROM actividad e
-        INNER JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)
-        WHERE a.country IS NOT NULL AND a.country != ''
-          {SIN_AGENCIAS_ED}
-        GROUP BY pais
+        SELECT COALESCE(n.pais, c.pais) as pais,
+            COALESCE(c.creadores, 0) as creadores,
+            COALESCE(n.publicadores, 0) as publicadores,
+            COALESCE(n.notas, 0) as notas
+        FROM notas_pais n
+        FULL JOIN creadores_pais c ON n.pais = c.pais
         ORDER BY notas DESC
     """
     df = _df(client, query)

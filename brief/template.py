@@ -547,9 +547,9 @@ def _resumen_cards(data, prev_corto) -> str:
          f"<b>{esc(top_sec_notas)}</b> fue la sección con más notas; "
          f"<b>{esc(top_sec_traf)}</b>, la de más tráfico."),
         ("06 · ORIGEN",
-         f"<b>{top_country}</b> fue la redacción con más notas: <b>{fmt_int(composer)}</b> por Composer y "
-         f"<b>{fmt_int(scribnews)}</b> por Scribnews. Las agencias sumaron <b>{fmt_int(agencias)}</b> notas "
-         f"automáticas, fuera del resto del informe."),
+         f"En toda la redacción se publicaron <b>{fmt_int(composer)}</b> notas por Composer y "
+         f"<b>{fmt_int(scribnews)}</b> por Scribnews; <b>{top_country}</b> fue el país con más notas. "
+         f"Las agencias sumaron <b>{fmt_int(agencias)}</b> notas automáticas, fuera del resto del informe."),
     ]
     return "".join(f'<div class="card6"><div class="n">{n}</div><p>{txt}</p></div>' for n, txt in cards)
 
