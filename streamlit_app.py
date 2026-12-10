@@ -324,6 +324,15 @@ _PATRON_TABLAS = re.compile("|".join(re.escape(t) for t in _REEMPLAZOS_CREADORES
 # pasan a tener CREATE.
 _PATRON_NOTAS_PUBLISH = re.compile(r"(notas_publish AS \(\s*SELECT DISTINCT[^)]*?WHERE )")
 
+# La pata de notas creadas pide que el CREATE caiga dentro del período. En la
+# vista creadores se saca ese límite: cuentan las notas de la persona
+# publicadas en el período aunque las haya creado antes (~2% en una semana),
+# igual que la tabla de creadores. Todas las queries cruzan después esas
+# notas con las publicadas en el período.
+_PATRON_NOTAS_CREATE = re.compile(
+    r"(notas_create AS \(\s*SELECT DISTINCT[^)]*?action_type = 'CREATE')"
+    r"\s*AND DATE\(event_timestamp\) BETWEEN '[^']*' AND '[^']*'")
+
 
 def adaptar_sql_creadores(sql: str) -> str:
     """Convierte una query de la vista completa en la de la vista creadores."""
@@ -331,6 +340,10 @@ def adaptar_sql_creadores(sql: str) -> str:
     sql, hechas = _PATRON_NOTAS_PUBLISH.subn(r"\1FALSE AND ", sql)
     if hechas != esperadas:
         raise ValueError("vista creadores: un bloque notas_publish no se pudo anular")
+    esperadas = sql.count("notas_create AS (")
+    sql, hechas = _PATRON_NOTAS_CREATE.subn(r"\1", sql)
+    if hechas != esperadas:
+        raise ValueError("vista creadores: un bloque notas_create no se pudo adaptar")
     # Una sola pasada: el SQL insertado no se vuelve a reemplazar.
     return _PATRON_TABLAS.sub(lambda m: _REEMPLAZOS_CREADORES[m.group(0)], sql)
 
