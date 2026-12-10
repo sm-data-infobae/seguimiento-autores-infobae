@@ -8,6 +8,7 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -227,6 +228,140 @@ def sql_safe(valor):
     return valor.replace("\\", "\\\\").replace("'", "\\'")
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# VISTA CREADORES
+# ═══════════════════════════════════════════════════════════════════════════════
+# El tablero tiene dos vistas que comparten todo el código:
+#   - "completo": la vista original (creadores y publicadores).
+#   - "creadores": la vista principal desde dic-2026. Cada nota cuenta solo
+#     para quien la creó, y las notas de Scribnews, que no traen autor, van a
+#     una fila "Autor Scribnews no identificado" por país en vez de
+#     atribuírselas a quien hizo el primer guardado.
+#
+# En vez de duplicar cada query, la vista creadores reescribe el SQL final
+# (ver adaptar_sql_creadores): reemplaza las tablas de actividad editorial,
+# autores y tráfico por versiones donde el creador de cada nota de Scribnews
+# es un pseudo-autor, y anula la pata "notas que publicó el usuario" del
+# filtro de persona. Así todas las secciones cambian juntas y no pueden
+# quedar desalineadas entre sí.
+#
+# El modo viaja como argumento de cada función con caché: si se leyera de un
+# global, las dos vistas se servirían los números cacheados de la otra.
+
+VISTA_COMPLETA = "completo"
+VISTA_CREADORES = "creadores"
+
+# Pseudo-autor de las notas de Scribnews: un email por país, para que el
+# filtro de país siga funcionando. El país es el del equipo de quien hizo el
+# primer guardado (la misma regla de país que ya usaban el tablero y el Brief);
+# solo cambia a quién se le atribuye la nota.
+SCRIBNEWS_SIN_AUTOR = "scribnews-sin-autor|"
+NOMBRE_SCRIBNEWS_SIN_AUTOR = "Autor Scribnews no identificado"
+
+_EDITORIAL_SCRIBNEWS_SINTETICO = f"""
+    SELECT s.* REPLACE (
+        'CREATE' AS action_type,
+        CONCAT('{SCRIBNEWS_SIN_AUTOR}', LOWER(COALESCE(a.country, 'sin pais'))) AS email_editor
+    )
+    FROM (
+        SELECT * FROM `{TABLE_EDITORIAL}`
+        WHERE source = 'scribnews'
+        -- Primer guardado; si la nota no tiene guardados, su primer evento
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY note_id
+            ORDER BY IF(action_type = 'SAVE', 0, 1), event_timestamp) = 1
+    ) s
+    -- El país sale solo de un guardado: una nota sin guardados queda "sin país"
+    -- (igual que en la vista completa y el Brief, donde no tiene creador).
+    LEFT JOIN `{TABLE_AUTHORS}` a
+      ON s.action_type = 'SAVE' AND LOWER(s.email_editor) = LOWER(a.email)
+"""
+
+# Actividad editorial: igual a la tabla, salvo que cada nota de Scribnews
+# tiene un único CREATE a nombre del pseudo-autor de su país.
+_EDITORIAL_CREADORES = f"""(
+    SELECT * FROM `{TABLE_EDITORIAL}`
+    WHERE NOT (source = 'scribnews' AND action_type = 'CREATE')
+    UNION ALL
+    {_EDITORIAL_SCRIBNEWS_SINTETICO}
+)"""
+
+# Autores: la tabla más una fila por país para el pseudo-autor.
+_AUTORES_CREADORES = f"""(
+    SELECT complete_name, email, country FROM `{TABLE_AUTHORS}`
+    UNION ALL
+    SELECT CONCAT('{NOMBRE_SCRIBNEWS_SIN_AUTOR}', IF(pais IS NULL, ' (sin país)', '')),
+           CONCAT('{SCRIBNEWS_SIN_AUTOR}', LOWER(COALESCE(pais, 'sin pais'))),
+           pais
+    FROM (
+        SELECT DISTINCT UPPER(country) AS pais FROM `{TABLE_AUTHORS}`
+        WHERE country IS NOT NULL AND country != ''
+        UNION ALL SELECT CAST(NULL AS STRING)
+    )
+)"""
+
+# Tráfico: el creator_email de las notas de Scribnews pasa a ser el pseudo-autor.
+_TRAFICO_CREADORES = f"""(
+    SELECT g.* REPLACE (
+        IF(g.production_source = 'scribnews',
+           COALESCE(sn.email_editor, '{SCRIBNEWS_SIN_AUTOR}sin pais'),
+           g.creator_email) AS creator_email)
+    FROM `{TABLE_PRODUCTIVITY}` g
+    LEFT JOIN ({_EDITORIAL_SCRIBNEWS_SINTETICO}) sn ON g.id_unico_arc = sn.note_id
+)"""
+
+_REEMPLAZOS_CREADORES = {
+    f"`{TABLE_EDITORIAL}`": _EDITORIAL_CREADORES,
+    f"`{TABLE_AUTHORS}`": _AUTORES_CREADORES,
+    f"`{TABLE_PRODUCTIVITY}`": _TRAFICO_CREADORES,
+}
+_PATRON_TABLAS = re.compile("|".join(re.escape(t) for t in _REEMPLAZOS_CREADORES))
+
+# Filtro de persona: las queries arman las notas "del usuario" como
+# creadas ∪ publicadas ∪ primer guardado. En la vista creadores la pata de
+# publicadas se anula (una nota publicada por un editor no es suya). La de
+# primer guardado queda vacía sola para Scribnews, porque todas sus notas
+# pasan a tener CREATE.
+_PATRON_NOTAS_PUBLISH = re.compile(r"(notas_publish AS \(\s*SELECT DISTINCT[^)]*?WHERE )")
+
+
+def adaptar_sql_creadores(sql: str) -> str:
+    """Convierte una query de la vista completa en la de la vista creadores."""
+    esperadas = sql.count("notas_publish AS (")
+    sql, hechas = _PATRON_NOTAS_PUBLISH.subn(r"\1FALSE AND ", sql)
+    if hechas != esperadas:
+        raise ValueError("vista creadores: un bloque notas_publish no se pudo anular")
+    # Una sola pasada: el SQL insertado no se vuelve a reemplazar.
+    return _PATRON_TABLAS.sub(lambda m: _REEMPLAZOS_CREADORES[m.group(0)], sql)
+
+
+class _ClienteCreadores:
+    """Cliente de BigQuery que adapta cada query a la vista creadores."""
+
+    def __init__(self, client):
+        self._client = client
+
+    def query(self, sql, *args, **kwargs):
+        return self._client.query(adaptar_sql_creadores(sql), *args, **kwargs)
+
+    def __getattr__(self, nombre):
+        return getattr(self._client, nombre)
+
+
+def cliente_para(client, modo: str):
+    """Devuelve el cliente que corresponde a la vista (sin envolverlo dos veces)."""
+    if modo != VISTA_CREADORES or isinstance(client, _ClienteCreadores):
+        return client
+    return _ClienteCreadores(client)
+
+
+def nombre_autor(valor):
+    """Nombre visible del pseudo-autor de Scribnews en tablas armadas con emails."""
+    if isinstance(valor, str) and valor.startswith(SCRIBNEWS_SIN_AUTOR):
+        return NOMBRE_SCRIBNEWS_SIN_AUTOR
+    return valor
+
+
 # st.fragment permite que un cambio de selectbox re-ejecute sólo ese bloque en
 # vez de todo el script. Se degrada a no-op en versiones que no lo tengan.
 _fragment = getattr(st, "fragment", None) or getattr(st, "experimental_fragment", None)
@@ -239,7 +374,7 @@ if _fragment is None:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_production_metrics(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None) -> dict:
+def load_production_metrics(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA) -> dict:
     """
     Carga métricas de PRODUCCIÓN desde arc_editorial_activity.
     
@@ -253,6 +388,7 @@ def load_production_metrics(_client, start_date: str, end_date: str, email_filte
     Notas "del usuario" = CREATE + FIRST_PUBLISH + PRIMER_SAVE (si no hay CREATE)
     Notas "publicadas" = notas "del usuario" que tienen FIRST_PUBLISH
     """
+    _client = cliente_para(_client, modo)
     seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
     pais_clause = pais_sql(pais_filter, "e.email_editor")
     join_clause = f"LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(e.email_editor) = LOWER(a.email)" if pais_filter else ""
@@ -260,6 +396,11 @@ def load_production_metrics(_client, start_date: str, end_date: str, email_filte
     # Publicadores y notas se filtran por el país del creador de la nota
     cte_creador, join_creador, pais_creador = pais_creador_sql(pais_filter, "e")
     with_creador = f"WITH {cte_creador}" if cte_creador else ""
+
+    # En la vista creadores, el pseudo-autor de Scribnews no es una persona:
+    # no suma como creador activo.
+    sin_pseudo = (f"AND NOT STARTS_WITH(e.email_editor, '{SCRIBNEWS_SIN_AUTOR}')"
+                  if modo == VISTA_CREADORES else "")
 
     creadores = 0
     publicadores = 0
@@ -405,6 +546,7 @@ def load_production_metrics(_client, start_date: str, end_date: str, email_filte
             FROM creaciones e
             {join_clause}
             WHERE e.email_editor IS NOT NULL AND e.email_editor != ''
+              {sin_pseudo}
               {seccion_clause} {pais_clause}
         """
         query_publicadores = f"""
@@ -473,7 +615,7 @@ def load_production_metrics(_client, start_date: str, end_date: str, email_filte
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_traffic_metrics(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None) -> dict:
+def load_traffic_metrics(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA) -> dict:
     """
     Carga métricas de TRÁFICO desde GA4_ARC_author_productivity_daily.
     
@@ -482,6 +624,7 @@ def load_traffic_metrics(_client, start_date: str, end_date: str, email_filter: 
     - Solo las que están publicadas
     - Calcula tráfico sobre esas notas
     """
+    _client = cliente_para(_client, modo)
     TABLE_SILVER = "data-prod-454014.Silver.GA4_productivity_cleaned"
     
     seccion_clause = f"AND g.section = '{seccion_filter}'" if seccion_filter else ""
@@ -723,15 +866,16 @@ def load_traffic_metrics(_client, start_date: str, end_date: str, email_filter: 
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_kpis(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None) -> dict:
+def load_kpis(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA) -> dict:
     """
     Combina métricas de producción (arc_editorial_activity) y tráfico (GA4).
     """
+    _client = cliente_para(_client, modo)
     # Producción (arc_editorial_activity) y tráfico (GA4) no dependen entre sí:
     # se cargan en paralelo.
     bloques = run_parallel({
-        'production': lambda: load_production_metrics(_client, start_date, end_date, email_filter, seccion_filter, pais_filter),
-        'traffic': lambda: load_traffic_metrics(_client, start_date, end_date, email_filter, seccion_filter, pais_filter),
+        'production': lambda: load_production_metrics(_client, start_date, end_date, email_filter, seccion_filter, pais_filter, modo),
+        'traffic': lambda: load_traffic_metrics(_client, start_date, end_date, email_filter, seccion_filter, pais_filter, modo),
     })
     production = bloques['production']
     traffic = bloques['traffic']
@@ -758,8 +902,9 @@ def load_kpis(_client, start_date: str, end_date: str, email_filter: str = None,
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_previous_kpis(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None) -> dict:
+def load_previous_kpis(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA) -> dict:
     """Carga KPIs del período anterior para comparación."""
+    _client = cliente_para(_client, modo)
     start_dt = datetime.strptime(start_date, '%Y-%m-%d')
     end_dt = datetime.strptime(end_date, '%Y-%m-%d')
     period_days = (end_dt - start_dt).days + 1
@@ -770,16 +915,17 @@ def load_previous_kpis(_client, start_date: str, end_date: str, email_filter: st
     prev_start_str = prev_start.strftime('%Y-%m-%d')
     prev_end_str = prev_end.strftime('%Y-%m-%d')
     
-    return load_kpis(_client, prev_start_str, prev_end_str, email_filter, seccion_filter, pais_filter)
+    return load_kpis(_client, prev_start_str, prev_end_str, email_filter, seccion_filter, pais_filter, modo)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_top_publishers(_client, start_date: str, end_date: str, limit: int = 10, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None) -> pd.DataFrame:
+def load_top_publishers(_client, start_date: str, end_date: str, limit: int = 10, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA) -> pd.DataFrame:
     """
     Top 10 Publicadores:
     - Con filtro de email: muestra QUIÉN PUBLICÓ las notas del usuario
     - Sin filtro: muestra los publicadores con más FIRST_PUBLISH
     """
+    _client = cliente_para(_client, modo)
     seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
     pais_clause = pais_sql(pais_filter, "e.email_editor")
     
@@ -871,12 +1017,16 @@ def load_top_publishers(_client, start_date: str, end_date: str, limit: int = 10
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_top_creators(_client, start_date: str, end_date: str, limit: int = 10, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None) -> pd.DataFrame:
+def load_top_creators(_client, start_date: str, end_date: str, limit: int = 10, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA) -> pd.DataFrame:
     """
     Top 10 Creadores:
     - Con filtro de email: muestra QUIÉN CREÓ las notas del usuario
     - Sin filtro: muestra los creadores con más notas
     """
+    _client = cliente_para(_client, modo)
+
+    if modo == VISTA_CREADORES:
+        return _top_creadores_vista_creadores(_client, start_date, end_date, limit, email_filter, seccion_filter, pais_filter)
     seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
     pais_clause = pais_sql(pais_filter, "e.email_editor")
     
@@ -979,10 +1129,55 @@ def load_top_creators(_client, start_date: str, end_date: str, limit: int = 10, 
         st.error(f"Error cargando top creadores: {e}")
         return pd.DataFrame()
 
+def _top_creadores_vista_creadores(_client, start_date, end_date, limit, email_filter, seccion_filter, pais_filter) -> pd.DataFrame:
+    """
+    Ranking de la vista creadores: notas PUBLICADAS en el período, cada una
+    contada una sola vez y a nombre de su creador (CREATE, o el pseudo-autor
+    de Scribnews). La suma de la tabla da el indicador "Notas Publicadas".
+    `_client` ya viene adaptado a la vista creadores.
+    """
+    seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
+    pais_clause = pais_sql(pais_filter, "cn.creador_email", alias="a")
+    email_clause = f"AND cn.creador_email = '{email_filter}'" if email_filter else ""
+    limit_clause = f"LIMIT {int(limit)}" if limit else ""
+    query = f"""
+        WITH creador_nota AS (
+            SELECT note_id,
+                   ARRAY_AGG(email_editor IGNORE NULLS
+                             ORDER BY IF(action_type = 'CREATE', 0, 1), event_timestamp
+                             LIMIT 1)[SAFE_OFFSET(0)] as creador_email
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type IN ('CREATE', 'SAVE')
+            GROUP BY note_id
+        )
+        SELECT
+            CASE
+                WHEN LOWER(cn.creador_email) = 'infobae' THEN 'Infobae (agencias)'
+                ELSE COALESCE(a.complete_name, cn.creador_email, 'Sin creador registrado')
+            END as Creador,
+            a.country as Pais,
+            COUNT(DISTINCT e.note_id) as notas_publicadas
+        FROM `{TABLE_EDITORIAL}` e
+        LEFT JOIN creador_nota cn ON e.note_id = cn.note_id
+        LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(cn.creador_email) = LOWER(a.email)
+        WHERE e.action_type = 'FIRST_PUBLISH'
+          AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
+          {seccion_clause} {pais_clause} {email_clause}
+        GROUP BY Creador, Pais
+        ORDER BY notas_publicadas DESC
+        {limit_clause}
+    """
+    try:
+        return _client.query(query).to_dataframe()
+    except Exception as e:
+        st.error(f"Error cargando creadores: {e}")
+        return pd.DataFrame()
+
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_daily_evolution(_client, start_date: str, end_date: str, metric: str = 'visits', email_filter: str = None, seccion_filter: str = None, pais_filter: str = None) -> pd.DataFrame:
+def load_daily_evolution(_client, start_date: str, end_date: str, metric: str = 'visits', email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA) -> pd.DataFrame:
     """Carga evolución diaria agregada en BigQuery. Usa lógica de PRIMER_SAVE como creador."""
+    _client = cliente_para(_client, modo)
     TABLE_SILVER = "data-prod-454014.Silver.GA4_productivity_cleaned"
     seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
     seccion_clause_gold = f"AND g.section = '{seccion_filter}'" if seccion_filter else ""
@@ -1159,11 +1354,12 @@ def load_daily_evolution(_client, start_date: str, end_date: str, metric: str = 
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_section_stats(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None) -> pd.DataFrame:
+def load_section_stats(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA) -> pd.DataFrame:
     """
     Carga estadísticas completas por sección.
     Usa lógica de PRIMER_SAVE como creador cuando hay filtro de email.
     """
+    _client = cliente_para(_client, modo)
     seccion_clause_editorial = f"AND ed.segment = '{seccion_filter}'" if seccion_filter else ""
     seccion_clause_gold = f"AND g.section = '{seccion_filter}'" if seccion_filter else ""
     # pais_sql resuelve también la opción "Sin asignar" (autores que no están
@@ -1323,7 +1519,7 @@ def load_section_stats(_client, start_date: str, end_date: str, email_filter: st
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_geo_data(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None) -> pd.DataFrame:
+def load_geo_data(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA) -> pd.DataFrame:
     """
     Carga datos geográficos. Usa lógica de PRIMER_SAVE como creador.
 
@@ -1332,6 +1528,7 @@ def load_geo_data(_client, start_date: str, end_date: str, email_filter: str = N
     sitio -- portadas y notas viejas incluidas -- y convivía en pantalla con
     KPIs 30 veces más chicos.
     """
+    _client = cliente_para(_client, modo)
     seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
     # País del CREADOR de la nota (con filtro de autor el país no aplica)
     cte_creador, join_authors, pais_clause = pais_creador_sql(None if email_filter else pais_filter, "e")
@@ -1412,10 +1609,11 @@ def load_geo_data(_client, start_date: str, end_date: str, email_filter: str = N
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_top_articles(_client, start_date: str, end_date: str, limit: int = 100, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None) -> pd.DataFrame:
+def load_top_articles(_client, start_date: str, end_date: str, limit: int = 100, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA) -> pd.DataFrame:
     """
     Carga top artículos. Usa lógica de PRIMER_SAVE como creador.
     """
+    _client = cliente_para(_client, modo)
     seccion_clause = f"AND g.section = '{seccion_filter}'" if seccion_filter else ""
     pais_clause = pais_sql(pais_filter, "g.creator_email")
     join_authors = f"LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(g.creator_email) = LOWER(a.email)" if pais_filter else ""
@@ -1637,8 +1835,9 @@ def get_last_data_date(_client) -> tuple:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_filter_options(_client, start_date: str, end_date: str) -> dict:
+def load_filter_options(_client, start_date: str, end_date: str, modo: str = VISTA_COMPLETA) -> dict:
     """Carga opciones para filtros (emails de creadores/publicadores y secciones)."""
+    _client = cliente_para(_client, modo)
     # Autores activos del período: quien creó (CREATE), quien publicó
     # (FIRST_PUBLISH) y quien hizo el PRIMER SAVE de una nota sin CREATE.
     # Las notas de scribnews no generan evento CREATE, así que sin esta última
@@ -1711,6 +1910,10 @@ def load_filter_options(_client, start_date: str, end_date: str) -> dict:
             for _, row in df_emails.iterrows():
                 email = row['email_editor']
                 display = row['display_name']
+                # El pseudo-autor de Scribnews (vista creadores) no es una
+                # persona: se ve en la tabla de creadores, no en el desplegable.
+                if email and email.startswith(SCRIBNEWS_SIN_AUTOR):
+                    continue
                 if email and display:
                     email_options[display] = email
             # Ordenar por nombre
@@ -1747,11 +1950,12 @@ def load_filter_options(_client, start_date: str, end_date: str) -> dict:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_source_efficiency(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None) -> pd.DataFrame:
+def load_source_efficiency(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA) -> pd.DataFrame:
     """
     Carga métricas de eficiencia por fuente de producción.
     Usa lógica de PRIMER_SAVE como creador.
     """
+    _client = cliente_para(_client, modo)
     seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
     # País del CREADOR de la nota
     cte_creador, join_authors, pais_clause = pais_creador_sql(pais_filter, "e")
@@ -1899,7 +2103,7 @@ def load_source_efficiency(_client, start_date: str, end_date: str, email_filter
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_author_productivity(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, metric_type: str = "created") -> pd.DataFrame:
+def load_author_productivity(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, metric_type: str = "created", modo: str = VISTA_COMPLETA) -> pd.DataFrame:
     """
     Carga datos de productividad por autor para scatter plot.
     
@@ -1908,6 +2112,7 @@ def load_author_productivity(_client, start_date: str, end_date: str, email_filt
     - published: muestra QUIÉN PUBLICÓ las notas del usuario
     - participated: muestra al usuario con todas sus notas
     """
+    _client = cliente_para(_client, modo)
     seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
     pais_clause = pais_sql(pais_filter, "e.email_editor")
     min_notas = 1 if email_filter else 3
@@ -2183,12 +2388,16 @@ def render_kpi_card(label: str, value: str, delta: float = None, delta_dir: str 
     """
 
 
-def render_kpis(kpis: dict, prev_kpis: dict):
+def render_kpis(kpis: dict, prev_kpis: dict, modo: str = VISTA_COMPLETA):
     """Renderiza la sección de KPIs principales."""
     
     # Fila superior - Volumen
     st.markdown("##### 📊 Volumen de Producción")
-    col1, col2, col3, col4, col5, col6 = st.columns(6)
+    if modo == VISTA_CREADORES:
+        # Sin tarjeta de publicadores
+        col1, col3, col4, col5, col6 = st.columns(5)
+    else:
+        col1, col2, col3, col4, col5, col6 = st.columns(6)
     
     with col1:
         st.markdown(render_kpi_card(
@@ -2196,11 +2405,12 @@ def render_kpis(kpis: dict, prev_kpis: dict):
             f"{kpis['creadores_activos']:,}"
         ), unsafe_allow_html=True)
     
-    with col2:
-        st.markdown(render_kpi_card(
-            "Publicadores", 
-            f"{kpis['publicadores_activos']:,}"
-        ), unsafe_allow_html=True)
+    if modo != VISTA_CREADORES:
+        with col2:
+            st.markdown(render_kpi_card(
+                "Publicadores", 
+                f"{kpis['publicadores_activos']:,}"
+            ), unsafe_allow_html=True)
     
     with col3:
         st.markdown(render_kpi_card(
@@ -2287,10 +2497,44 @@ def render_kpis(kpis: dict, prev_kpis: dict):
         """)
 
 
+def render_creadores_completo(top_creators: pd.DataFrame):
+    """
+    Vista creadores: todos los creadores del período (no solo el top 10), con
+    scroll y descarga completa. Incluye la fila del pseudo-autor de Scribnews.
+    """
+    st.markdown('<div class="section-title">✍️ Creadores</div>', unsafe_allow_html=True)
+    st.markdown(f"""
+        <p style='color: {GRIS_TEXTO}; font-size: 0.8rem;'>
+            Notas publicadas en el período, a nombre de quien las creó. Cada nota cuenta
+            una sola vez, así que la suma de la tabla da el total de notas publicadas.
+            Scribnews no informa quién escribió cada nota: esas notas aparecen como
+            <b>{NOMBRE_SCRIBNEWS_SIN_AUTOR}</b>, con el país del equipo de quien la
+            guardó primero en Arc.
+        </p>
+    """, unsafe_allow_html=True)
+
+    if top_creators.empty:
+        st.info("No hay datos de creadores")
+        return
+
+    display_df = top_creators.copy()
+    display_df.columns = ['Creador', 'País', 'Notas']
+    display_df['País'] = display_df['País'].fillna('').str.title()
+    st.dataframe(display_df, hide_index=True, use_container_width=True, height=350)
+    st.download_button("📥 Descargar todos los creadores (CSV)",
+                       display_df.to_csv(index=False), "infobae_creadores.csv",
+                       "text/csv", key="download-creadores")
+
+
 @_fragment
-def render_impact_zone(top_publishers: pd.DataFrame, top_creators: pd.DataFrame, geo_df: pd.DataFrame):
+def render_impact_zone(top_publishers: pd.DataFrame, top_creators: pd.DataFrame, geo_df: pd.DataFrame, modo: str = VISTA_COMPLETA):
     """Renderiza la Zona de Impacto: Top Publicadores, Top Creadores y Datos geográficos."""
     
+    if modo == VISTA_CREADORES:
+        render_creadores_completo(top_creators)
+        render_geo_zone(geo_df)
+        return
+
     # Primera fila: Top Publicadores y Top Creadores
     col1, col2 = st.columns(2)
     
@@ -2327,6 +2571,11 @@ def render_impact_zone(top_publishers: pd.DataFrame, top_creators: pd.DataFrame,
             st.info("No hay datos de creadores")
     
     # Segunda fila: Datos geográficos
+    render_geo_zone(geo_df)
+
+
+def render_geo_zone(geo_df: pd.DataFrame):
+    """Renderiza "¿Desde dónde nos leen?" (compartido por las dos vistas)."""
     st.markdown('<div class="section-title">🌍 ¿Desde dónde nos leen?</div>', unsafe_allow_html=True)
     
     # Traducción de países al español
@@ -2426,7 +2675,7 @@ def fill_missing_days(daily_data: pd.DataFrame, start_date: str, end_date: str, 
 
 
 @_fragment
-def render_temporal_zone(client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, ultima_fecha=None):
+def render_temporal_zone(client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, ultima_fecha=None, modo: str = VISTA_COMPLETA):
     """Renderiza la Zona Temporal con línea de tendencia."""
     
     st.markdown('<div class="section-title">📈 Evolución Temporal</div>', unsafe_allow_html=True)
@@ -2448,9 +2697,12 @@ def render_temporal_zone(client, start_date: str, end_date: str, email_filter: s
         'Scrolls Completos': 'scrolls'
     }
     
-    selected_metric = st.selectbox("Ver evolución de:", options=list(metric_options.keys()), key="temporal_metric")
+    # En la vista creadores arranca en "Notas Publicadas" (pedido de dic-2026)
+    opciones = list(metric_options.keys())
+    indice = opciones.index('Notas Publicadas') if modo == VISTA_CREADORES else 0
+    selected_metric = st.selectbox("Ver evolución de:", options=opciones, index=indice, key="temporal_metric")
     
-    daily_data = load_daily_evolution(client, start_date, end_date, metric_options[selected_metric], email_filter, seccion_filter, pais_filter)
+    daily_data = load_daily_evolution(client, start_date, end_date, metric_options[selected_metric], email_filter, seccion_filter, pais_filter, modo)
     
     if daily_data.empty:
         st.warning("No hay suficientes datos temporales")
@@ -2693,7 +2945,7 @@ def render_source_efficiency(source_stats: pd.DataFrame):
 
 
 @_fragment
-def render_author_scatter(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None):
+def render_author_scatter(_client, start_date: str, end_date: str, email_filter: str = None, seccion_filter: str = None, pais_filter: str = None, modo: str = VISTA_COMPLETA):
     """Renderiza el scatter plot de productividad por autor con selector de métrica."""
     
     st.markdown('<div class="section-title">👤 Productividad por Autor</div>', unsafe_allow_html=True)
@@ -2706,6 +2958,9 @@ def render_author_scatter(_client, start_date: str, end_date: str, email_filter:
             "Notas Publicadas": "published", 
             "Total Participación": "participated"
         }
+        if modo == VISTA_CREADORES:
+            # La vista creadores no muestra publicadores
+            metric_options = {"Notas Creadas": "created"}
         selected_metric = st.selectbox(
             "Ver por:",
             options=list(metric_options.keys()),
@@ -2732,7 +2987,10 @@ def render_author_scatter(_client, start_date: str, end_date: str, email_filter:
         """, unsafe_allow_html=True)
     
     # Cargar datos con el tipo seleccionado
-    author_stats = load_author_productivity(_client, start_date, end_date, email_filter, seccion_filter, pais_filter, metric_type)
+    author_stats = load_author_productivity(_client, start_date, end_date, email_filter, seccion_filter, pais_filter, metric_type, modo)
+    if modo == VISTA_CREADORES and 'autor' in author_stats.columns:
+        # El pseudo-autor de Scribnews no es una persona: fuera del gráfico
+        author_stats = author_stats[~author_stats['autor'].astype(str).str.startswith(NOMBRE_SCRIBNEWS_SIN_AUTOR)]
     
     if author_stats.empty:
         st.warning("No hay datos de autores disponibles para esta selección")
@@ -2867,7 +3125,7 @@ def render_author_scatter(_client, start_date: str, end_date: str, email_filter:
             """, unsafe_allow_html=True)
 
 
-def render_data_grid(top_articles: pd.DataFrame):
+def render_data_grid(top_articles: pd.DataFrame, modo: str = VISTA_COMPLETA):
     """Renderiza el Data Grid de auditoría con todas las métricas y links clickeables."""
     
     st.markdown('<div class="section-title">📋 Detalle de Notas</div>', unsafe_allow_html=True)
@@ -2878,6 +3136,10 @@ def render_data_grid(top_articles: pd.DataFrame):
     
     # Preparar DataFrame para mostrar
     display_df = top_articles.copy()
+    if modo == VISTA_CREADORES:
+        display_df = display_df.drop(columns=['publicador'], errors='ignore')
+        if 'creador' in display_df.columns:
+            display_df['creador'] = display_df['creador'].map(nombre_autor)
     
     # Renombrar columnas
     display_df = display_df.rename(columns={
@@ -2954,10 +3216,16 @@ def render_data_grid(top_articles: pd.DataFrame):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def main():
+    # Vista: la de creadores es la principal. La original (creadores y
+    # publicadores) queda accesible con ?vista=completa.
+    modo = VISTA_COMPLETA if st.query_params.get("vista") == "completa" else VISTA_CREADORES
+    subtitulo = ("Productividad por creador" if modo == VISTA_CREADORES
+                 else "Dashboard de Productividad e Impacto Editorial")
+
     # Header
-    st.markdown('''
+    st.markdown(f'''
         <h1 class="main-header">📰 <span class="orange">INFOBAE</span> Centro de Control Editorial</h1>
-        <p class="subtitle">Dashboard de Productividad e Impacto Editorial</p>
+        <p class="subtitle">{subtitulo}</p>
     ''', unsafe_allow_html=True)
     
     # Sidebar
@@ -2992,6 +3260,9 @@ def main():
                                  help="Informe del mes cerrado, listo para compartir")
                 except Exception:
                     pass
+            if modo == VISTA_COMPLETA and st.button("⬅️ Volver a la vista de creadores"):
+                st.query_params.clear()
+                st.rerun()
         else:
             st.markdown('<span class="status-badge status-error">✗ Sin conexión</span>', unsafe_allow_html=True)
             st.info("⚙️ Configura las credenciales en Settings → Secrets")
@@ -3025,12 +3296,12 @@ def main():
         st.caption("💡 Escribí en el dropdown para buscar")
         
         # Cargar opciones de filtros (query ligera)
-        filter_options = load_filter_options(client, start_str, end_str)
+        filter_options = load_filter_options(client, start_str, end_str, modo)
         
         # Dropdown de Creador/Publicador (muestra nombre, filtra por email)
         email_display_options = ["Todos"] + list(filter_options['email_options'].keys())
         selected_display_name = st.selectbox(
-            "Creador/Publicador", 
+            "Creador" if modo == VISTA_CREADORES else "Creador/Publicador", 
             options=email_display_options,
             index=0, 
             key="email_filter"
@@ -3074,15 +3345,20 @@ def main():
     # todos juntos: el tiempo total pasa a ser el de la query más lenta.
     with st.spinner("🔄 Cargando datos..."):
         datos = run_parallel({
-            'kpis': lambda: load_kpis(client, start_str, end_str, email_filter, seccion_filter, pais_filter),
-            'prev_kpis': lambda: load_previous_kpis(client, start_str, end_str, email_filter, seccion_filter, pais_filter),
-            'top_publishers': lambda: load_top_publishers(client, start_str, end_str, 10, email_filter, seccion_filter, pais_filter),
-            'top_creators': lambda: load_top_creators(client, start_str, end_str, 10, email_filter, seccion_filter, pais_filter),
-            'geo_df': lambda: load_geo_data(client, start_str, end_str, email_filter, seccion_filter, pais_filter),
-            'section_stats': lambda: load_section_stats(client, start_str, end_str, email_filter, seccion_filter, pais_filter),
-            'top_articles': lambda: load_top_articles(client, start_str, end_str, 100, email_filter, seccion_filter, pais_filter),
+            'kpis': lambda: load_kpis(client, start_str, end_str, email_filter, seccion_filter, pais_filter, modo),
+            'prev_kpis': lambda: load_previous_kpis(client, start_str, end_str, email_filter, seccion_filter, pais_filter, modo),
+            # La vista creadores no muestra publicadores
+            'top_publishers': ((lambda: pd.DataFrame()) if modo == VISTA_CREADORES else
+                               (lambda: load_top_publishers(client, start_str, end_str, 10, email_filter, seccion_filter, pais_filter, modo))),
+            # Vista creadores: todos los creadores (limit None), con scroll y descarga
+            'top_creators': lambda: load_top_creators(client, start_str, end_str,
+                                                      None if modo == VISTA_CREADORES else 10,
+                                                      email_filter, seccion_filter, pais_filter, modo),
+            'geo_df': lambda: load_geo_data(client, start_str, end_str, email_filter, seccion_filter, pais_filter, modo),
+            'section_stats': lambda: load_section_stats(client, start_str, end_str, email_filter, seccion_filter, pais_filter, modo),
+            'top_articles': lambda: load_top_articles(client, start_str, end_str, 100, email_filter, seccion_filter, pais_filter, modo),
             # Nuevas métricas de análisis
-            'source_efficiency': lambda: load_source_efficiency(client, start_str, end_str, email_filter, seccion_filter, pais_filter),
+            'source_efficiency': lambda: load_source_efficiency(client, start_str, end_str, email_filter, seccion_filter, pais_filter, modo),
         })
         kpis = datos['kpis']
         prev_kpis = datos['prev_kpis']
@@ -3103,13 +3379,13 @@ def main():
         f'Métricas sobre las notas publicadas entre el {start.strftime("%d/%m/%Y")} '
         f'y el {end.strftime("%d/%m/%Y")}. El tráfico a notas anteriores no se incluye.</p>',
         unsafe_allow_html=True)
-    render_kpis(kpis, prev_kpis)
+    render_kpis(kpis, prev_kpis, modo)
     
     st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
-    render_impact_zone(top_publishers, top_creators, geo_df)
+    render_impact_zone(top_publishers, top_creators, geo_df, modo)
     
     st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
-    render_temporal_zone(client, start_str, end_str, email_filter, seccion_filter, pais_filter, ultima_fecha=ultima_fecha_date)
+    render_temporal_zone(client, start_str, end_str, email_filter, seccion_filter, pais_filter, ultima_fecha=ultima_fecha_date, modo=modo)
     
     st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
     render_section_analysis(section_stats)
@@ -3119,10 +3395,10 @@ def main():
     render_source_efficiency(source_efficiency)
     
     st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
-    render_author_scatter(client, start_str, end_str, email_filter, seccion_filter, pais_filter)
+    render_author_scatter(client, start_str, end_str, email_filter, seccion_filter, pais_filter, modo)
     
     st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
-    render_data_grid(top_articles)
+    render_data_grid(top_articles, modo)
     
     # Footer
     st.markdown('<div class="divider"></div>', unsafe_allow_html=True)
