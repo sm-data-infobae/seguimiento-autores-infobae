@@ -49,6 +49,9 @@ TABLE_PRODUCTIVITY_SILVER = "data-prod-454014.Silver.GA4_productivity_cleaned"
 TABLE_GEO_SOURCES = "data-prod-454014.Silver.GA4_geo_sources_metrics"
 TABLE_EDITORIAL = "data-prod-454014.Silver.arc_editorial_activity"
 TABLE_AUTHORS = "data-prod-454014.Bronze.authors_infobae_raw"
+# Exportaciones de ScribNews a Arc (job scribnews-exports, diario): quién
+# escribió cada nota de Scribnews. Hay datos desde el 22/12/2025.
+TABLE_SCRIBNEWS_EXPORTS = "data-prod-454014.Bronze.scribnews_export_arc_logs"
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # CSS PERSONALIZADO
@@ -234,9 +237,11 @@ def sql_safe(valor):
 # El tablero tiene dos vistas que comparten todo el código:
 #   - "completo": la vista original (creadores y publicadores).
 #   - "creadores": la vista principal desde dic-2026. Cada nota cuenta solo
-#     para quien la creó, y las notas de Scribnews, que no traen autor, van a
-#     una fila "Autor Scribnews no identificado" por país en vez de
-#     atribuírselas a quien hizo el primer guardado.
+#     para quien la creó. En Scribnews, Arc no registra al autor: se toma de
+#     las exportaciones de ScribNews a Arc (quien exportó el borrador). Las
+#     notas sin ese registro (anteriores al 22/12/2025) van a una fila
+#     "Autor Scribnews no identificado" por país, en vez de atribuírselas a
+#     quien hizo el primer guardado.
 #
 # En vez de duplicar cada query, la vista creadores reescribe el SQL final
 # (ver adaptar_sql_creadores): reemplaza las tablas de actividad editorial,
@@ -251,17 +256,19 @@ def sql_safe(valor):
 VISTA_COMPLETA = "completo"
 VISTA_CREADORES = "creadores"
 
-# Pseudo-autor de las notas de Scribnews: un email por país, para que el
-# filtro de país siga funcionando. El país es el del equipo de quien hizo el
-# primer guardado (la misma regla de país que ya usaban el tablero y el Brief);
-# solo cambia a quién se le atribuye la nota.
+# Creador de las notas de Scribnews: quien exportó el borrador a Arc (primera
+# exportación de la nota). Si la nota no tiene exportación registrada, queda a
+# nombre de un pseudo-autor: un email por país, para que el filtro de país
+# siga funcionando. Ese país es el del equipo de quien hizo el primer guardado
+# (la misma regla que ya usaban el tablero y el Brief).
 SCRIBNEWS_SIN_AUTOR = "scribnews-sin-autor|"
 NOMBRE_SCRIBNEWS_SIN_AUTOR = "Autor Scribnews no identificado"
 
 _EDITORIAL_SCRIBNEWS_SINTETICO = f"""
     SELECT s.* REPLACE (
         'CREATE' AS action_type,
-        CONCAT('{SCRIBNEWS_SIN_AUTOR}', LOWER(COALESCE(a.country, 'sin pais'))) AS email_editor
+        COALESCE(x.user_email,
+                 CONCAT('{SCRIBNEWS_SIN_AUTOR}', LOWER(COALESCE(a.country, 'sin pais')))) AS email_editor
     )
     FROM (
         SELECT * FROM `{TABLE_EDITORIAL}`
@@ -275,10 +282,17 @@ _EDITORIAL_SCRIBNEWS_SINTETICO = f"""
     -- (igual que en la vista completa y el Brief, donde no tiene creador).
     LEFT JOIN `{TABLE_AUTHORS}` a
       ON s.action_type = 'SAVE' AND LOWER(s.email_editor) = LOWER(a.email)
+    LEFT JOIN (
+        SELECT note_id,
+               ARRAY_AGG(user_email IGNORE NULLS ORDER BY created_at LIMIT 1)[SAFE_OFFSET(0)] AS user_email
+        FROM `{TABLE_SCRIBNEWS_EXPORTS}`
+        WHERE note_id IS NOT NULL
+        GROUP BY note_id
+    ) x ON s.note_id = x.note_id
 """
 
 # Actividad editorial: igual a la tabla, salvo que cada nota de Scribnews
-# tiene un único CREATE a nombre del pseudo-autor de su país.
+# tiene un único CREATE a nombre de quien la exportó (o del pseudo-autor).
 _EDITORIAL_CREADORES = f"""(
     SELECT * FROM `{TABLE_EDITORIAL}`
     WHERE NOT (source = 'scribnews' AND action_type = 'CREATE')
@@ -300,7 +314,7 @@ _AUTORES_CREADORES = f"""(
     )
 )"""
 
-# Tráfico: el creator_email de las notas de Scribnews pasa a ser el pseudo-autor.
+# Tráfico: el creator_email de las notas de Scribnews pasa a ser quien la exportó.
 _TRAFICO_CREADORES = f"""(
     SELECT g.* REPLACE (
         IF(g.production_source = 'scribnews',
@@ -2614,8 +2628,9 @@ def render_creadores_completo(top_creators: pd.DataFrame):
         <p style='color: {GRIS_TEXTO}; font-size: 0.8rem;'>
             Notas publicadas en el período, a nombre de quien las creó. Cada nota cuenta
             una sola vez, así que la suma de la tabla da el total de notas publicadas.
-            Scribnews no informa quién escribió cada nota: esas notas aparecen como
-            <b>{NOMBRE_SCRIBNEWS_SIN_AUTOR}</b>, con el país del equipo de quien la
+            Las notas de Scribnews van a nombre de quien las exportó a Arc. Ese registro
+            existe desde el 22/12/2025: las anteriores aparecen como
+            <b>{NOMBRE_SCRIBNEWS_SIN_AUTOR}</b>, con el país del equipo de quien las
             guardó primero en Arc.
         </p>
     """, unsafe_allow_html=True)
