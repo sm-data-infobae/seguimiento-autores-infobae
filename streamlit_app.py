@@ -1142,6 +1142,26 @@ def load_top_creators(_client, start_date: str, end_date: str, limit: int = 10, 
         st.error(f"Error cargando top creadores: {e}")
         return pd.DataFrame()
 
+def creador_nota_cte() -> str:
+    """
+    CTE `creador_nota` (note_id, creador_email) de la vista creadores: el
+    CREATE de la nota (en Scribnews, el pseudo-autor) o, si no tiene, el
+    primer guardado. Lo usan el ranking, el desplegable y el detalle de notas
+    para que los tres cuenten igual.
+    """
+    return f"""
+        creador_nota AS (
+            SELECT note_id,
+                   ARRAY_AGG(email_editor IGNORE NULLS
+                             ORDER BY IF(action_type = 'CREATE', 0, 1), event_timestamp
+                             LIMIT 1)[SAFE_OFFSET(0)] as creador_email
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type IN ('CREATE', 'SAVE')
+            GROUP BY note_id
+        )
+    """
+
+
 def _top_creadores_vista_creadores(_client, start_date, end_date, limit, email_filter, seccion_filter, pais_filter) -> pd.DataFrame:
     """
     Ranking de la vista creadores: notas PUBLICADAS en el período, cada una
@@ -1154,15 +1174,7 @@ def _top_creadores_vista_creadores(_client, start_date, end_date, limit, email_f
     email_clause = f"AND cn.creador_email = '{email_filter}'" if email_filter else ""
     limit_clause = f"LIMIT {int(limit)}" if limit else ""
     query = f"""
-        WITH creador_nota AS (
-            SELECT note_id,
-                   ARRAY_AGG(email_editor IGNORE NULLS
-                             ORDER BY IF(action_type = 'CREATE', 0, 1), event_timestamp
-                             LIMIT 1)[SAFE_OFFSET(0)] as creador_email
-            FROM `{TABLE_EDITORIAL}`
-            WHERE action_type IN ('CREATE', 'SAVE')
-            GROUP BY note_id
-        )
+        WITH {creador_nota_cte()}
         SELECT
             CASE
                 WHEN LOWER(cn.creador_email) = 'infobae' THEN 'Infobae (agencias)'
@@ -1627,6 +1639,8 @@ def load_top_articles(_client, start_date: str, end_date: str, limit: int = 100,
     Carga top artículos. Usa lógica de PRIMER_SAVE como creador.
     """
     _client = cliente_para(_client, modo)
+    if modo == VISTA_CREADORES:
+        return _detalle_notas_vista_creadores(_client, start_date, end_date, email_filter, seccion_filter, pais_filter)
     seccion_clause = f"AND g.section = '{seccion_filter}'" if seccion_filter else ""
     pais_clause = pais_sql(pais_filter, "g.creator_email")
     join_authors = f"LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(g.creator_email) = LOWER(a.email)" if pais_filter else ""
@@ -1807,6 +1821,71 @@ def load_top_articles(_client, start_date: str, end_date: str, limit: int = 100,
         return pd.DataFrame()
 
 
+def _detalle_notas_vista_creadores(_client, start_date, end_date, email_filter, seccion_filter, pais_filter) -> pd.DataFrame:
+    """
+    Detalle de la vista creadores: TODAS las notas publicadas en el período
+    (no solo las 100 con más tráfico), con su creador y el tráfico del
+    período. Son las mismas notas que cuenta la tabla de creadores, también
+    las que no tuvieron tráfico. `_client` ya viene adaptado.
+    """
+    seccion_clause = f"AND segment = '{seccion_filter}'" if seccion_filter else ""
+    pais_clause = pais_sql(pais_filter, "cn.creador_email", alias="a")
+    email_clause = f"AND cn.creador_email = '{email_filter}'" if email_filter else ""
+    query = f"""
+        WITH {creador_nota_cte()},
+        publicadas AS (
+            SELECT note_id,
+                   ANY_VALUE(story_url) as url,
+                   ANY_VALUE(title) as titulo,
+                   ANY_VALUE(segment) as seccion,
+                   ANY_VALUE(source) as fuente_produccion,
+                   ANY_VALUE(title_word_count) as palabras_titulo,
+                   ANY_VALUE(body_word_count) as palabras_body
+            FROM `{TABLE_EDITORIAL}`
+            WHERE action_type = 'FIRST_PUBLISH'
+              AND DATE(event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
+              {seccion_clause}
+            GROUP BY note_id
+        ),
+        trafico AS (
+            SELECT g.id_unico_arc as note_id,
+                   SUM(g.visits) as visitas,
+                   SUM(g.pageviews) as pageviews,
+                   SAFE_DIVIDE(SUM(g.scrolls), SUM(g.visits)) as scroll_promedio
+            FROM `{TABLE_PRODUCTIVITY}` g
+            WHERE g.date BETWEEN '{start_date}' AND '{end_date}'
+              AND g.id_unico_arc IN (SELECT note_id FROM publicadas)
+            GROUP BY g.id_unico_arc
+        )
+        SELECT
+            p.url,
+            COALESCE(NULLIF(p.titulo, ''), '-') as titulo,
+            p.seccion,
+            COALESCE(cn.creador_email, '-') as creador,
+            CASE
+                WHEN LOWER(COALESCE(p.fuente_produccion, '')) LIKE '%scribnews%' THEN 'Scribnews'
+                WHEN LOWER(COALESCE(p.fuente_produccion, '')) LIKE '%composer%' THEN 'Composer'
+                ELSE COALESCE(p.fuente_produccion, '-')
+            END as fuente,
+            COALESCE(t.visitas, 0) as visitas,
+            COALESCE(t.pageviews, 0) as pageviews,
+            ROUND(COALESCE(t.scroll_promedio, 0), 2) as scroll_promedio,
+            COALESCE(p.palabras_titulo, 0) as palabras_titulo,
+            COALESCE(p.palabras_body, 0) as palabras_body
+        FROM publicadas p
+        LEFT JOIN creador_nota cn ON p.note_id = cn.note_id
+        LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(cn.creador_email) = LOWER(a.email)
+        LEFT JOIN trafico t ON p.note_id = t.note_id
+        WHERE TRUE {pais_clause} {email_clause}
+        ORDER BY visitas DESC
+    """
+    try:
+        return _client.query(query).to_dataframe()
+    except Exception as e:
+        st.error(f"Error cargando artículos: {e}")
+        return pd.DataFrame()
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_last_data_date(_client) -> tuple:
     """
@@ -1882,6 +1961,21 @@ def load_filter_options(_client, start_date: str, end_date: str, modo: str = VIS
               AND NOT EXISTS (SELECT 1 FROM notas_con_create nc WHERE nc.note_id = ps.note_id)
         )
     """
+
+    if modo == VISTA_CREADORES:
+        # Solo creadores de notas publicadas en el período, con la misma regla
+        # que la tabla de creadores: quien solo publica no aparece.
+        autores_activos_cte = f"""
+            {creador_nota_cte()},
+            autores_activos AS (
+                SELECT DISTINCT cn.creador_email as email_editor
+                FROM `{TABLE_EDITORIAL}` e
+                JOIN creador_nota cn ON e.note_id = cn.note_id
+                WHERE e.action_type = 'FIRST_PUBLISH'
+                  AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
+                  AND cn.creador_email IS NOT NULL AND cn.creador_email != ''
+            )
+        """
 
     # Emails de creadores y publicadores con nombres (LEFT JOIN con autores)
     query_emails = f"""
@@ -2515,7 +2609,7 @@ def render_creadores_completo(top_creators: pd.DataFrame):
     Vista creadores: todos los creadores del período (no solo el top 10), con
     scroll y descarga completa. Incluye la fila del pseudo-autor de Scribnews.
     """
-    st.markdown('<div class="section-title">✍️ Creadores</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-title">✍️ Top Creadores</div>', unsafe_allow_html=True)
     st.markdown(f"""
         <p style='color: {GRIS_TEXTO}; font-size: 0.8rem;'>
             Notas publicadas en el período, a nombre de quien las creó. Cada nota cuenta
@@ -3147,6 +3241,10 @@ def render_data_grid(top_articles: pd.DataFrame, modo: str = VISTA_COMPLETA):
         st.warning("No hay datos para mostrar")
         return
     
+    if modo == VISTA_CREADORES:
+        st.caption(f"Todas las notas publicadas en el período ({len(top_articles):,}".replace(",", ".")
+                   + "), ordenadas por sesiones. La descarga trae la lista completa.")
+
     # Preparar DataFrame para mostrar
     display_df = top_articles.copy()
     if modo == VISTA_CREADORES:
