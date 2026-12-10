@@ -3267,7 +3267,9 @@ def main():
             # Brief mensual (informe fijo por mes cerrado, estética informe de audiencias).
             # En try/except: si Streamlit no registró la página (deploy a medio
             # reiniciar), el tablero tiene que seguir andando igual.
-            if hasattr(st, "page_link"):
+            # En la vista creadores el link al Brief queda oculto (pedido de
+            # dic-2026); la página sigue andando en /Brief_mensual.
+            if modo == VISTA_COMPLETA and hasattr(st, "page_link"):
                 try:
                     st.page_link("pages/1_Brief_mensual.py", label="📋 Brief mensual",
                                  help="Informe del mes cerrado, listo para compartir")
