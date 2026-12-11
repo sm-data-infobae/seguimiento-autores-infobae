@@ -462,7 +462,7 @@ def render_brief_html(data: dict, con_volver: bool = False) -> str:
     <p><a href="{TABLERO_URL}" target="_blank">Abrir el tablero completo →</a></p>
     <div class="method">
       <b>Brief de Autores · {esc(label)} (mes completo), comparado contra {esc(prev_label)} completo.</b><br><br>
-      La producción sale de la actividad editorial de ARC (creadores = evento CREATE o, si la nota no lo tiene, primer guardado; publicadores y notas =
+      La producción sale de la actividad editorial de ARC (creadores = evento CREATE; en las notas de Scribnews, quien exportó la nota a Arc; publicadores y notas =
       FIRST_PUBLISH). Las notas de agencias (usuario "infobae": EFE, EuropaPress, Narrativa, etc.) quedan
       afuera de todos los números —producción, tráfico y tiempo de lectura incluidos— salvo del capítulo 05,
       que las compara contra Composer y Scribnews. El tráfico sale de GA4 y cubre únicamente las notas

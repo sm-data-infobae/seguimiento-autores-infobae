@@ -27,6 +27,9 @@ TABLE_PRODUCTIVITY = "data-prod-454014.Gold.GA4_ARC_author_productivity_daily"
 TABLE_PRODUCTIVITY_SILVER = "data-prod-454014.Silver.GA4_productivity_cleaned"
 TABLE_EDITORIAL = "data-prod-454014.Silver.arc_editorial_activity"
 TABLE_AUTHORS = "data-prod-454014.Bronze.authors_infobae_raw"
+# Exportaciones de ScribNews a Arc: quién escribió cada nota de Scribnews.
+# Hay datos desde el 22/12/2025.
+TABLE_SCRIBNEWS_EXPORTS = "data-prod-454014.Bronze.scribnews_export_arc_logs"
 
 MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
          "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
@@ -37,28 +40,69 @@ SIN_AGENCIAS_ED = "AND LOWER(e.email_editor) != 'infobae'"
 SIN_AGENCIAS_GOLD = "AND LOWER(COALESCE(g.creator_email, '')) != 'infobae'"
 
 
+# Creador de cada nota de Scribnews (note_id, email_editor, event_timestamp).
+# Arc no registra al autor: es quien exportó el borrador a Arc (primera
+# exportación), igual que en la vista creadores del tablero. Si la nota no
+# tiene exportación registrada (anteriores al 22/12/2025) queda quien hizo el
+# primer guardado; el tablero las muestra aparte como "Autor Scribnews no
+# identificado", con el país de esa misma persona, así que los totales por
+# país coinciden.
+_CREADOR_SCRIBNEWS = f"""
+    SELECT s.note_id,
+           COALESCE(x.user_email, IF(s.action_type = 'SAVE', s.email_editor, NULL)) AS email_editor,
+           s.event_timestamp
+    FROM (
+        SELECT note_id, action_type, email_editor, event_timestamp
+        FROM `{TABLE_EDITORIAL}`
+        WHERE source = 'scribnews'
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY note_id
+            ORDER BY IF(action_type = 'SAVE', 0, 1), event_timestamp) = 1
+    ) s
+    LEFT JOIN (
+        SELECT note_id,
+               ARRAY_AGG(user_email IGNORE NULLS ORDER BY created_at LIMIT 1)[SAFE_OFFSET(0)] AS user_email
+        FROM `{TABLE_SCRIBNEWS_EXPORTS}`
+        WHERE note_id IS NOT NULL
+        GROUP BY note_id
+    ) x ON s.note_id = x.note_id
+"""
+
+# Actividad editorial para identificar creadores: igual a la tabla, salvo que
+# cada nota de Scribnews tiene un único CREATE a nombre de su creador.
+EDITORIAL_CREADOR = f"""(
+    SELECT note_id, action_type, email_editor, event_timestamp
+    FROM `{TABLE_EDITORIAL}`
+    WHERE NOT (source = 'scribnews' AND action_type = 'CREATE')
+    UNION ALL
+    SELECT note_id, 'CREATE', email_editor, event_timestamp
+    FROM ({_CREADOR_SCRIBNEWS})
+)"""
+
+
 def _creaciones_cte(start, end):
     """
     CTE `creaciones` (note_id, email_editor): quién creó cada nota del período.
-    Es el evento CREATE o, para las notas que nunca tuvieron CREATE (las de
-    Scribnews no lo generan), el PRIMER SAVE dentro del período. Misma
-    definición que creaciones_cte del tablero; `notas_con_create` va sin filtro
-    de fecha a propósito (pregunta si la nota tuvo un CREATE alguna vez).
+    Es el evento CREATE (en Scribnews, quien exportó la nota a Arc) o, para
+    las notas que nunca tuvieron CREATE, el PRIMER SAVE dentro del período.
+    Misma definición que la vista creadores del tablero; `notas_con_create` va
+    sin filtro de fecha a propósito (pregunta si la nota tuvo un CREATE alguna
+    vez).
     """
     return f"""
         primer_save AS (
             SELECT note_id, email_editor,
                    ROW_NUMBER() OVER (PARTITION BY note_id ORDER BY event_timestamp) as rn
-            FROM `{TABLE_EDITORIAL}`
+            FROM {EDITORIAL_CREADOR}
             WHERE action_type = 'SAVE'
               AND DATE(event_timestamp) BETWEEN '{start}' AND '{end}'
         ),
         notas_con_create AS (
-            SELECT DISTINCT note_id FROM `{TABLE_EDITORIAL}` WHERE action_type = 'CREATE'
+            SELECT DISTINCT note_id FROM {EDITORIAL_CREADOR} WHERE action_type = 'CREATE'
         ),
         creaciones AS (
             SELECT note_id, email_editor
-            FROM `{TABLE_EDITORIAL}`
+            FROM {EDITORIAL_CREADOR}
             WHERE action_type = 'CREATE'
               AND DATE(event_timestamp) BETWEEN '{start}' AND '{end}'
             UNION ALL
@@ -299,9 +343,9 @@ def _top_authors(client, start, end, action, limit=10) -> list:
              'notas': int(r['notas']), 'rol': nombre} for _, r in df.iterrows()]
 
 
-# Creador de cada nota: el del evento CREATE o, si la nota no tiene, el del
-# primer SAVE de toda su historia. Misma definición que pais_creador_sql del
-# tablero y que creator_email en la tabla de tráfico, así las notas por país
+# Creador de cada nota: el del evento CREATE (en Scribnews, quien exportó la
+# nota a Arc) o, si la nota no tiene, el del primer SAVE de toda su historia.
+# Misma definición que la vista creadores del tablero, así las notas por país
 # del Brief dan lo mismo que el tablero con el filtro de país.
 CREADOR_NOTA_CTE = f"""
         creador_nota AS (
@@ -309,7 +353,7 @@ CREADOR_NOTA_CTE = f"""
                    ARRAY_AGG(email_editor IGNORE NULLS
                              ORDER BY IF(action_type = 'CREATE', 0, 1), event_timestamp
                              LIMIT 1)[SAFE_OFFSET(0)] as creador_email
-            FROM `{TABLE_EDITORIAL}`
+            FROM {EDITORIAL_CREADOR}
             WHERE action_type IN ('CREATE', 'SAVE')
             GROUP BY note_id
         )"""
@@ -412,10 +456,16 @@ def _countries_production(client, start, end) -> list:
 
 
 def _countries_traffic(client, start, end) -> dict:
-    """Tráfico por país del creador. Devuelve {pais: {...}}."""
+    """
+    Tráfico por país del creador. Devuelve {pais: {...}}. En las notas de
+    Scribnews el creador es quien la exportó a Arc, no el creator_email de la
+    tabla de tráfico (que es quien hizo el primer guardado).
+    """
     base = f"""
         FROM `{TABLE_PRODUCTIVITY}` g
-        INNER JOIN `{TABLE_AUTHORS}` a ON LOWER(g.creator_email) = LOWER(a.email)
+        LEFT JOIN ({_CREADOR_SCRIBNEWS}) sn ON g.id_unico_arc = sn.note_id
+        INNER JOIN `{TABLE_AUTHORS}` a
+            ON LOWER(IF(g.production_source = 'scribnews', sn.email_editor, g.creator_email)) = LOWER(a.email)
         WHERE g.date BETWEEN '{start}' AND '{end}'
           AND DATE(g.publish_date) BETWEEN '{start}' AND '{end}'
           AND a.country IS NOT NULL AND a.country != ''
