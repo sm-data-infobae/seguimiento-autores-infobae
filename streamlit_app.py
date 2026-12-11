@@ -2490,6 +2490,14 @@ def load_author_productivity(_client, start_date: str, end_date: str, email_filt
 # FUNCIONES DE RENDERIZADO
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def csv_para_descarga(df: pd.DataFrame) -> bytes:
+    """
+    CSV de las descargas. Va con BOM (utf-8-sig) para que Excel lea bien los
+    acentos, y recibe los números sin formato para que se puedan sumar.
+    """
+    return df.to_csv(index=False).encode("utf-8-sig")
+
+
 def format_number(num: float) -> str:
     """Formatea números grandes de forma legible."""
     if pd.isna(num) or num is None:
@@ -2614,12 +2622,19 @@ def render_kpis(kpis: dict, prev_kpis: dict, modo: str = VISTA_COMPLETA):
         ), unsafe_allow_html=True)
     
     # Leyenda explicativa
-    with st.expander("ℹ️ ¿Qué significa cada métrica?", expanded=False):
-        st.markdown("""
+    if modo == VISTA_CREADORES:
+        texto_produccion = """
+        **Volumen de Producción:**
+        - **Creadores**: Personas distintas que crearon notas en el período, publicadas o no. En las notas de Scribnews el creador es quien exportó la nota a Arc. La tabla "Top Creadores" lista solo a quienes tienen notas publicadas en el período, por eso puede no coincidir con esta tarjeta
+        - **Notas Publicadas**"""
+    else:
+        texto_produccion = """
         **Volumen de Producción:**
         - **Creadores**: Emails únicos que crearon notas en el período. Si la nota no tiene evento de creación (las de Scribnews), cuenta quien hizo el primer guardado (si hay filtro de autor, muestra solo ese creador)
         - **Publicadores**: Emails únicos que publicaron notas (si hay filtro de autor, muestra quiénes publicaron las notas de ese creador; si hay filtro de país, quiénes publicaron las notas creadas en ese país)
-        - **Notas Publicadas**: Notas distintas publicadas por primera vez en el período
+        - **Notas Publicadas**"""
+    with st.expander("ℹ️ ¿Qué significa cada métrica?", expanded=False):
+        st.markdown(texto_produccion + """: Notas distintas publicadas por primera vez en el período
         - **Sesiones Únicas**: Sesiones distintas que visitaron las notas del período (una visita que recorre varias notas cuenta una sola vez)
         - **Usuarios Únicos**: Personas distintas que visitaron las notas del período
         - Si el rango elegido incluye fechas anteriores a la medición precisa, estas dos tarjetas pasan a llamarse **"Sesiones (suma diaria)"** y **"Alcance (suma diaria)"**: suman los únicos de cada nota y día, por lo que un mismo lector puede contarse más de una vez
@@ -2663,7 +2678,7 @@ def render_creadores_completo(top_creators: pd.DataFrame):
     display_df['País'] = display_df['País'].fillna('').str.title()
     st.dataframe(display_df, hide_index=True, use_container_width=True, height=350)
     st.download_button("📥 Descargar todos los creadores (CSV)",
-                       display_df.to_csv(index=False), "infobae_creadores.csv",
+                       csv_para_descarga(display_df), "infobae_creadores.csv",
                        "text/csv", key="download-creadores")
 
 
@@ -3304,6 +3319,11 @@ def render_data_grid(top_articles: pd.DataFrame, modo: str = VISTA_COMPLETA):
     # Reordenar columnas
     cols_order = ['Título', 'Sección', 'Creador', 'Publicador', 'Fuente', 'Pal. Título', 'Pal. Body', 'Sesiones', 'Pageviews', 'Scroll', 'URL']
     display_df = display_df[[c for c in cols_order if c in display_df.columns]]
+
+    # La descarga lleva los números sin formato (el scroll, en porcentaje)
+    csv_df = display_df.copy()
+    csv_df['Scroll'] = (csv_df['Scroll'].astype(float) * 100).round(2)
+    csv_df = csv_df.rename(columns={'Scroll': 'Scroll (%)'})
     
     # Formatear números con separador de miles
     display_df['Sesiones'] = display_df['Sesiones'].apply(lambda x: f"{int(x):,}".replace(",", ".") if pd.notna(x) else "0")
@@ -3353,8 +3373,7 @@ def render_data_grid(top_articles: pd.DataFrame, modo: str = VISTA_COMPLETA):
     )
     
     # Botón de descarga
-    csv = display_df.to_csv(index=False)
-    st.download_button("📥 Descargar CSV", csv, "infobae_editorial_data.csv", "text/csv", key='download-csv')
+    st.download_button("📥 Descargar CSV", csv_para_descarga(csv_df), "infobae_editorial_data.csv", "text/csv", key='download-csv')
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # APLICACIÓN PRINCIPAL
@@ -3462,9 +3481,13 @@ def main():
             options=pais_options,
             index=0,
             key="pais_filter",
-            help="Filtra por el país de quien creó la nota (o de quien hizo el "
-                 "primer guardado, si la nota viene de Scribnews). Una nota creada "
-                 "en México y publicada por un editor de Argentina cuenta para México."
+            help=("Filtra por el país de quien creó la nota (en Scribnews, de quien "
+                  "la exportó a Arc). Una nota creada en México y publicada por un "
+                  "editor de Argentina cuenta para México."
+                  if modo == VISTA_CREADORES else
+                  "Filtra por el país de quien creó la nota (o de quien hizo el "
+                  "primer guardado, si la nota viene de Scribnews). Una nota creada "
+                  "en México y publicada por un editor de Argentina cuenta para México.")
         )
         
         selected_section = st.selectbox(
