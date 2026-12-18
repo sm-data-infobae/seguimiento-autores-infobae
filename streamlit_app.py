@@ -54,6 +54,11 @@ TABLE_AUTHORS = "data-prod-454014.Bronze.authors_infobae_raw"
 TABLE_SCRIBNEWS_EXPORTS = "data-prod-454014.Bronze.scribnews_export_arc_logs"
 # Firma pública -> persona (se edita a mano) y área de cada persona (RRHH)
 TABLE_FIRMAS = "data-prod-454014.Bronze.authors_firma_map"
+# Vistas materializadas de la vista por firma (se refrescan solas cuando cambia
+# la editorial o el mapa de firmas). Se definen con _EDITORIAL_FIRMA y
+# _FIRMA_NOTA: si cambian, recrearlas con ddl_vistas_firma().
+TABLE_EDITORIAL_FIRMA = "data-prod-454014.Silver.arc_editorial_activity_firma"
+TABLE_FIRMA_NOTA = "data-prod-454014.Silver.arc_firma_nota"
 TABLE_AREAS = "data-prod-454014.Bronze.authors_area"
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -489,11 +494,26 @@ _TRAFICO_FIRMA = f"""(
         IF(f.email_firma IS NOT NULL AND LOWER(IFNULL(g.creator_email, '')) != 'infobae',
            f.email_firma, g.creator_email) AS creator_email)
     FROM {_TRAFICO_CREADORES} g
-    LEFT JOIN {_FIRMA_NOTA} f ON g.id_unico_arc = f.note_id
+    LEFT JOIN `{TABLE_FIRMA_NOTA}` f ON g.id_unico_arc = f.note_id
 )"""
 
+# Calcular la firma de cada nota sobre toda la historia en cada consulta
+# duplicaba el tiempo de carga (~54 s el mes completo): el tablero lee las
+# vistas materializadas, que tienen el mismo resultado ya calculado.
+def ddl_vistas_firma() -> str:
+    """DDL de las vistas materializadas de la vista por firma."""
+    opciones = ("OPTIONS (enable_refresh = true, refresh_interval_minutes = 60, "
+                "max_staleness = INTERVAL \"6\" HOUR, allow_non_incremental_definition = true)")
+    return (
+        f"CREATE OR REPLACE MATERIALIZED VIEW `{TABLE_FIRMA_NOTA}`\n"
+        f"CLUSTER BY note_id\n{opciones}\nAS {_FIRMA_NOTA.strip()[1:-1]};\n\n"
+        f"CREATE OR REPLACE MATERIALIZED VIEW `{TABLE_EDITORIAL_FIRMA}`\n"
+        f"PARTITION BY DATE(event_timestamp)\nCLUSTER BY email_editor, note_id\n"
+        f"{opciones}\nAS {_EDITORIAL_FIRMA.strip()[1:-1]};\n")
+
+
 _REEMPLAZOS_FIRMA = {
-    f"`{TABLE_EDITORIAL}`": _EDITORIAL_FIRMA,
+    f"`{TABLE_EDITORIAL}`": f"`{TABLE_EDITORIAL_FIRMA}`",
     f"`{TABLE_AUTHORS}`": _AUTORES_FIRMA,
     f"`{TABLE_PRODUCTIVITY}`": _TRAFICO_FIRMA,
 }
@@ -683,6 +703,7 @@ def load_production_metrics(_client, start_date: str, end_date: str, email_filte
                 SELECT DISTINCT cr.creador_email
                 FROM creadores_reales cr
                 WHERE cr.note_id IN (SELECT note_id FROM todas_notas_usuario)
+                  {sin_pseudo.replace('e.email_editor', 'cr.creador_email')}
             )
             SELECT 
                 (SELECT COUNT(*) FROM creadores_notas) as total_creadores,
@@ -3357,7 +3378,11 @@ def render_author_scatter(_client, start_date: str, end_date: str, email_filter:
         author_stats = author_stats[~author_stats['autor'].astype(str).str.endswith('(firma externa)')]
     
     if author_stats.empty:
-        st.warning("No hay datos de autores disponibles para esta selección")
+        if email_filter and str(email_filter).startswith(FIRMA_EXTERNA):
+            st.info("Las firmas externas no tienen gráfico de productividad: "
+                    "no son personas de la redacción.")
+        else:
+            st.warning("No hay datos de autores disponibles para esta selección")
         return
     
     # Labels dinámicos según la métrica y si hay filtro
