@@ -52,6 +52,9 @@ TABLE_AUTHORS = "data-prod-454014.Bronze.authors_infobae_raw"
 # Exportaciones de ScribNews a Arc (job scribnews-exports, diario): quién
 # escribió cada nota de Scribnews. Hay datos desde el 22/12/2025.
 TABLE_SCRIBNEWS_EXPORTS = "data-prod-454014.Bronze.scribnews_export_arc_logs"
+# Firma pública -> persona (se edita a mano) y área de cada persona (RRHH)
+TABLE_FIRMAS = "data-prod-454014.Bronze.authors_firma_map"
+TABLE_AREAS = "data-prod-454014.Bronze.authors_area"
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # CSS PERSONALIZADO
@@ -142,19 +145,62 @@ def run_parallel(tasks: dict, max_workers: int = 8) -> dict:
 SIN_ASIGNAR = "— Sin asignar —"
 
 
+# Filtro de área (vistas por firma y por creador). Viaja dentro del mismo
+# argumento que el país, así todas las queries que ya filtran por país filtran
+# también por área sin cambiar su firma: "PAIS<SEP>AREA" (país puede ir vacío).
+SIN_AREA = "— Sin área —"
+AREA_FIRMA_EXTERNA = "Firmas externas"
+_SEP_AREA = "||area="
+
+
+def combinar_filtro_autor(pais, area):
+    """Une país y área en el valor que reciben las queries (None si no hay filtro)."""
+    if not area:
+        return pais
+    return f"{pais or ''}{_SEP_AREA}{area}"
+
+
+def separar_filtro_autor(filtro):
+    """Inversa de combinar_filtro_autor: devuelve (pais, area)."""
+    if filtro and _SEP_AREA in filtro:
+        pais, area = filtro.split(_SEP_AREA, 1)
+        return (pais or None), area
+    return filtro, None
+
+
 def pais_sql(pais_filter, email_col="e.email_editor", alias="a"):
     """
-    Cláusula SQL del filtro de país. Con SIN_ASIGNAR devuelve los editores sin
-    fila en la tabla de autores, excluyendo los usuarios de sistema (agencias,
-    scribnews, middleware) para que las 6.700 notas automáticas semanales no
-    sepulten a las personas.
+    Cláusula SQL del filtro de país (y de área, si viene). Con SIN_ASIGNAR
+    devuelve los editores sin fila en la tabla de autores, excluyendo los
+    usuarios de sistema (agencias, scribnews, middleware) para que las 6.700
+    notas automáticas semanales no sepulten a las personas.
+
+    El área se busca por email en la tabla de áreas (listado de RRHH), contra
+    la persona a la que se atribuye la nota (`email_col`).
     """
     if not pais_filter:
         return ""
-    if pais_filter == SIN_ASIGNAR:
-        return (f"AND {alias}.email IS NULL AND LOWER({email_col}) NOT IN "
-                "('infobae', 'scribnews', 'infobae middleware')")
-    return f"AND UPPER({alias}.country) = UPPER('{pais_filter}')"
+    pais, area = separar_filtro_autor(pais_filter)
+    partes = []
+    if pais == SIN_ASIGNAR:
+        partes.append(f"AND {alias}.email IS NULL AND LOWER({email_col}) NOT IN "
+                      "('infobae', 'scribnews', 'infobae middleware')")
+    elif pais:
+        partes.append(f"AND UPPER({alias}.country) = UPPER('{pais}')")
+    if area == AREA_FIRMA_EXTERNA:
+        partes.append(f"AND STARTS_WITH(LOWER({email_col}), '{FIRMA_EXTERNA}')")
+    elif area == SIN_AREA:
+        # Personas de la tabla de autores sin área cargada (ni externas ni
+        # el pseudo-autor de Scribnews)
+        partes.append(
+            f"AND {alias}.email IS NOT NULL "
+            f"AND NOT STARTS_WITH(LOWER({email_col}), '{FIRMA_EXTERNA}') "
+            f"AND NOT STARTS_WITH(LOWER({email_col}), '{SCRIBNEWS_SIN_AUTOR}') "
+            f"AND LOWER(TRIM({email_col})) NOT IN (SELECT email FROM `{TABLE_AREAS}`)")
+    elif area:
+        partes.append(f"AND LOWER(TRIM({email_col})) IN "
+                      f"(SELECT email FROM `{TABLE_AREAS}` WHERE area = '{area}')")
+    return " ".join(partes)
 
 
 def creaciones_cte(start_date, end_date):
@@ -255,6 +301,16 @@ def sql_safe(valor):
 
 VISTA_COMPLETA = "completo"
 VISTA_CREADORES = "creadores"
+# Vista por firma (principal desde dic-2026, pedido de Natalia): igual a la de
+# creadores, pero cada nota va a nombre de quien la FIRMA (author_front) si la
+# firma está en la tabla de equivalencias; si no, queda el creador de Arc.
+VISTA_FIRMA = "firma"
+# Vistas donde cada nota cuenta para una sola persona (sin publicadores)
+VISTAS_POR_AUTOR = (VISTA_FIRMA, VISTA_CREADORES)
+
+# Firmas que no son de ninguna persona de la tabla de autores (columnistas,
+# medios, "Redacción X"): pseudo-email "firma|<firma normalizada>".
+FIRMA_EXTERNA = "firma|"
 
 # Creador de las notas de Scribnews: quien exportó el borrador a Arc (primera
 # exportación de la nota). Si la nota no tiene exportación registrada, queda a
@@ -350,6 +406,102 @@ _REEMPLAZOS_CREADORES = {
 }
 _PATRON_TABLAS = re.compile("|".join(re.escape(t) for t in _REEMPLAZOS_CREADORES))
 
+
+# ── Vista por firma ───────────────────────────────────────────────────────────
+# Parte de la vista creadores y cambia solo a quién se atribuye cada nota:
+#   - Firma de la nota = el último author_front cargado (sin vacíos, "Null"
+#     ni "Empty").
+#   - Si la firma está en TABLE_FIRMAS con email, la nota va a esa persona;
+#     si está como 'externa', va a un pseudo-autor por firma (FIRMA_EXTERNA).
+#   - Si no hay firma, la firma no está en la tabla (las nuevas no entran
+#     hasta regenerarla) o es ambigua sin resolver, queda el creador de Arc.
+#   - Las notas de agencias (creador 'infobae') no cambian.
+# La clave de cruce tiene que normalizarse igual que cuando se armó la tabla.
+def _firma_norm_sql(col: str) -> str:
+    """Firma en minúsculas, sin tildes, solo letras, palabras de 2+ letras."""
+    return (
+        "ARRAY_TO_STRING(ARRAY(SELECT t FROM UNNEST(SPLIT(TRIM(REGEXP_REPLACE("
+        f"REGEXP_REPLACE(LOWER(NORMALIZE({col}, NFD)), r'\\pM', ''), r'[^a-z]+', ' ')), ' ')) t "
+        "WITH OFFSET o WHERE LENGTH(t) > 1 ORDER BY o), ' ')")
+
+
+_FIRMA_NOTA = f"""(
+    SELECT f.note_id,
+           IF(m.tipo = 'externa', CONCAT('{FIRMA_EXTERNA}', m.firma_norm),
+              LOWER(TRIM(m.email))) AS email_firma
+    FROM (
+        SELECT note_id,
+               ARRAY_AGG(author_front ORDER BY event_timestamp DESC LIMIT 1)[OFFSET(0)] AS firma
+        FROM `{TABLE_EDITORIAL}`
+        WHERE author_front IS NOT NULL
+          AND TRIM(author_front) NOT IN ('', 'Null', 'null', 'Empty')
+        GROUP BY note_id
+    ) f
+    JOIN `{TABLE_FIRMAS}` m ON m.firma_norm = {_firma_norm_sql('f.firma')}
+    WHERE m.email IS NOT NULL OR m.tipo = 'externa'
+)"""
+
+# Actividad editorial: la de la vista creadores, con un único CREATE por nota
+# firmada a nombre de la firma. Se arma desde el evento que define al creador
+# (CREATE o, si no hay, primer guardado) para conservar su fecha y sección, y
+# se sacan los CREATE originales de esa nota.
+_EDITORIAL_FIRMA = f"""(
+    WITH base AS {_EDITORIAL_CREADORES},
+    firma AS {_FIRMA_NOTA},
+    evento_creador AS (
+        SELECT * FROM base
+        WHERE action_type IN ('CREATE', 'SAVE')
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY note_id
+            ORDER BY IF(action_type = 'CREATE', 0, 1), event_timestamp) = 1
+    ),
+    reasignadas AS (
+        SELECT c.* REPLACE (
+            'CREATE' AS action_type,
+            f.email_firma AS email_editor,
+            COALESCE(c.story_url, u.story_url) AS story_url)
+        FROM evento_creador c
+        JOIN firma f ON c.note_id = f.note_id
+        LEFT JOIN {_URL_NOTA} u ON c.note_id = u.note_id
+        WHERE LOWER(IFNULL(c.email_editor, '')) != 'infobae'
+    )
+    SELECT * FROM base
+    WHERE NOT (action_type = 'CREATE' AND note_id IN (SELECT note_id FROM reasignadas))
+    UNION ALL
+    SELECT * FROM reasignadas
+)"""
+
+# Autores: los de la vista creadores más una fila por firma externa
+_AUTORES_FIRMA = f"""(
+    SELECT complete_name, email, country FROM {_AUTORES_CREADORES}
+    UNION ALL
+    SELECT CONCAT(ANY_VALUE(firma), ' (firma externa)'),
+           CONCAT('{FIRMA_EXTERNA}', firma_norm),
+           CAST(NULL AS STRING)
+    FROM `{TABLE_FIRMAS}`
+    WHERE tipo = 'externa'
+    GROUP BY firma_norm
+)"""
+
+# Tráfico: el creator_email pasa a ser la firma (salvo agencias)
+_TRAFICO_FIRMA = f"""(
+    SELECT g.* REPLACE (
+        IF(f.email_firma IS NOT NULL AND LOWER(IFNULL(g.creator_email, '')) != 'infobae',
+           f.email_firma, g.creator_email) AS creator_email)
+    FROM {_TRAFICO_CREADORES} g
+    LEFT JOIN {_FIRMA_NOTA} f ON g.id_unico_arc = f.note_id
+)"""
+
+_REEMPLAZOS_FIRMA = {
+    f"`{TABLE_EDITORIAL}`": _EDITORIAL_FIRMA,
+    f"`{TABLE_AUTHORS}`": _AUTORES_FIRMA,
+    f"`{TABLE_PRODUCTIVITY}`": _TRAFICO_FIRMA,
+}
+_REEMPLAZOS_POR_VISTA = {
+    VISTA_CREADORES: _REEMPLAZOS_CREADORES,
+    VISTA_FIRMA: _REEMPLAZOS_FIRMA,
+}
+
 # Filtro de persona: las queries arman las notas "del usuario" como
 # creadas ∪ publicadas ∪ primer guardado. En la vista creadores la pata de
 # publicadas se anula (una nota publicada por un editor no es suya). La de
@@ -367,8 +519,9 @@ _PATRON_NOTAS_CREATE = re.compile(
     r"\s*AND DATE\(event_timestamp\) BETWEEN '[^']*' AND '[^']*'")
 
 
-def adaptar_sql_creadores(sql: str) -> str:
-    """Convierte una query de la vista completa en la de la vista creadores."""
+def adaptar_sql_creadores(sql: str, modo: str = VISTA_CREADORES) -> str:
+    """Convierte una query de la vista completa en la de la vista por autor
+    (creadores o firma): mismas reglas, distintas tablas de reemplazo."""
     esperadas = sql.count("notas_publish AS (")
     sql, hechas = _PATRON_NOTAS_PUBLISH.subn(r"\1FALSE AND ", sql)
     if hechas != esperadas:
@@ -378,17 +531,19 @@ def adaptar_sql_creadores(sql: str) -> str:
     if hechas != esperadas:
         raise ValueError("vista creadores: un bloque notas_create no se pudo adaptar")
     # Una sola pasada: el SQL insertado no se vuelve a reemplazar.
-    return _PATRON_TABLAS.sub(lambda m: _REEMPLAZOS_CREADORES[m.group(0)], sql)
+    reemplazos = _REEMPLAZOS_POR_VISTA[modo]
+    return _PATRON_TABLAS.sub(lambda m: reemplazos[m.group(0)], sql)
 
 
 class _ClienteCreadores:
-    """Cliente de BigQuery que adapta cada query a la vista creadores."""
+    """Cliente de BigQuery que adapta cada query a la vista por autor."""
 
-    def __init__(self, client):
+    def __init__(self, client, modo: str = VISTA_CREADORES):
         self._client = client
+        self._modo = modo
 
     def query(self, sql, *args, **kwargs):
-        return self._client.query(adaptar_sql_creadores(sql), *args, **kwargs)
+        return self._client.query(adaptar_sql_creadores(sql, self._modo), *args, **kwargs)
 
     def __getattr__(self, nombre):
         return getattr(self._client, nombre)
@@ -396,16 +551,24 @@ class _ClienteCreadores:
 
 def cliente_para(client, modo: str):
     """Devuelve el cliente que corresponde a la vista (sin envolverlo dos veces)."""
-    if modo != VISTA_CREADORES or isinstance(client, _ClienteCreadores):
+    if modo not in VISTAS_POR_AUTOR or isinstance(client, _ClienteCreadores):
         return client
-    return _ClienteCreadores(client)
+    return _ClienteCreadores(client, modo)
 
 
 def nombre_autor(valor):
     """Nombre visible del pseudo-autor de Scribnews en tablas armadas con emails."""
     if isinstance(valor, str) and valor.startswith(SCRIBNEWS_SIN_AUTOR):
         return NOMBRE_SCRIBNEWS_SIN_AUTOR
+    if isinstance(valor, str) and valor.startswith(FIRMA_EXTERNA):
+        return valor[len(FIRMA_EXTERNA):].title() + " (firma externa)"
     return valor
+
+
+def area_sql(email_col: str, alias: str = "ar") -> str:
+    """Área para mostrar: la de RRHH (join `alias`), o "Firmas externas"."""
+    return (f"IF(STARTS_WITH(LOWER({email_col}), '{FIRMA_EXTERNA}'), "
+            f"'{AREA_FIRMA_EXTERNA}', {alias}.area)")
 
 
 # st.fragment permite que un cambio de selectbox re-ejecute sólo ese bloque en
@@ -445,8 +608,10 @@ def load_production_metrics(_client, start_date: str, end_date: str, email_filte
 
     # En la vista creadores, el pseudo-autor de Scribnews no es una persona:
     # no suma como creador activo.
-    sin_pseudo = (f"AND NOT STARTS_WITH(e.email_editor, '{SCRIBNEWS_SIN_AUTOR}')"
-                  if modo == VISTA_CREADORES else "")
+    # Las firmas externas tampoco: no son personas de la redacción.
+    sin_pseudo = (f"AND NOT STARTS_WITH(e.email_editor, '{SCRIBNEWS_SIN_AUTOR}') "
+                  f"AND NOT STARTS_WITH(e.email_editor, '{FIRMA_EXTERNA}')"
+                  if modo in VISTAS_POR_AUTOR else "")
 
     creadores = 0
     publicadores = 0
@@ -1071,7 +1236,7 @@ def load_top_creators(_client, start_date: str, end_date: str, limit: int = 10, 
     """
     _client = cliente_para(_client, modo)
 
-    if modo == VISTA_CREADORES:
+    if modo in VISTAS_POR_AUTOR:
         return _top_creadores_vista_creadores(_client, start_date, end_date, limit, email_filter, seccion_filter, pais_filter)
     seccion_clause = f"AND e.segment = '{seccion_filter}'" if seccion_filter else ""
     pais_clause = pais_sql(pais_filter, "e.email_editor")
@@ -1214,14 +1379,16 @@ def _top_creadores_vista_creadores(_client, start_date, end_date, limit, email_f
                 ELSE COALESCE(a.complete_name, cn.creador_email, 'Sin creador registrado')
             END as Creador,
             a.country as Pais,
+            {area_sql('cn.creador_email')} as Area,
             COUNT(DISTINCT e.note_id) as notas_publicadas
         FROM `{TABLE_EDITORIAL}` e
         LEFT JOIN creador_nota cn ON e.note_id = cn.note_id
         LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(cn.creador_email) = LOWER(a.email)
+        LEFT JOIN `{TABLE_AREAS}` ar ON LOWER(TRIM(cn.creador_email)) = ar.email
         WHERE e.action_type = 'FIRST_PUBLISH'
           AND DATE(e.event_timestamp) BETWEEN '{start_date}' AND '{end_date}'
           {seccion_clause} {pais_clause} {email_clause}
-        GROUP BY Creador, Pais
+        GROUP BY Creador, Pais, Area
         ORDER BY notas_publicadas DESC
         {limit_clause}
     """
@@ -1672,7 +1839,7 @@ def load_top_articles(_client, start_date: str, end_date: str, limit: int = 100,
     Carga top artículos. Usa lógica de PRIMER_SAVE como creador.
     """
     _client = cliente_para(_client, modo)
-    if modo == VISTA_CREADORES:
+    if modo in VISTAS_POR_AUTOR:
         return _detalle_notas_vista_creadores(_client, start_date, end_date, email_filter, seccion_filter, pais_filter)
     seccion_clause = f"AND g.section = '{seccion_filter}'" if seccion_filter else ""
     pais_clause = pais_sql(pais_filter, "g.creator_email")
@@ -1894,7 +2061,10 @@ def _detalle_notas_vista_creadores(_client, start_date, end_date, email_filter, 
             p.url,
             COALESCE(NULLIF(p.titulo, ''), '-') as titulo,
             p.seccion,
-            COALESCE(cn.creador_email, '-') as creador,
+            -- Firmas externas: el nombre de la firma (no tienen email)
+            COALESCE(IF(STARTS_WITH(cn.creador_email, '{FIRMA_EXTERNA}'), a.complete_name,
+                        cn.creador_email), '-') as creador,
+            {area_sql('cn.creador_email')} as area,
             CASE
                 WHEN LOWER(COALESCE(p.fuente_produccion, '')) LIKE '%scribnews%' THEN 'Scribnews'
                 WHEN LOWER(COALESCE(p.fuente_produccion, '')) LIKE '%composer%' THEN 'Composer'
@@ -1908,6 +2078,7 @@ def _detalle_notas_vista_creadores(_client, start_date, end_date, email_filter, 
         FROM publicadas p
         LEFT JOIN creador_nota cn ON p.note_id = cn.note_id
         LEFT JOIN `{TABLE_AUTHORS}` a ON LOWER(cn.creador_email) = LOWER(a.email)
+        LEFT JOIN `{TABLE_AREAS}` ar ON LOWER(TRIM(cn.creador_email)) = ar.email
         LEFT JOIN trafico t ON p.note_id = t.note_id
         WHERE TRUE {pais_clause} {email_clause}
         ORDER BY visitas DESC
@@ -1995,7 +2166,7 @@ def load_filter_options(_client, start_date: str, end_date: str, modo: str = VIS
         )
     """
 
-    if modo == VISTA_CREADORES:
+    if modo in VISTAS_POR_AUTOR:
         # Solo creadores de notas publicadas en el período, con la misma regla
         # que la tabla de creadores: quien solo publica no aparece.
         autores_activos_cte = f"""
@@ -2075,17 +2246,37 @@ def load_filter_options(_client, start_date: str, end_date: str, modo: str = VIS
         except:
             return []
 
-    # Las tres queries son independientes: se lanzan juntas.
+    # Áreas de RRHH de quienes tienen notas en el período (solo vistas por autor)
+    query_areas = f"""
+        WITH {autores_activos_cte}
+        SELECT DISTINCT ar.area
+        FROM `{TABLE_AREAS}` ar
+        INNER JOIN autores_activos e ON ar.email = LOWER(TRIM(e.email_editor))
+        WHERE ar.area IS NOT NULL
+    """
+
+    def fetch_areas():
+        if modo not in VISTAS_POR_AUTOR:
+            return []
+        try:
+            df_areas = _client.query(query_areas).to_dataframe()
+            return sorted([a for a in df_areas['area'].dropna().unique() if a.strip()])
+        except:
+            return []
+
+    # Las queries son independientes: se lanzan juntas.
     results = run_parallel({
         'email_options': fetch_emails,
         'secciones': fetch_secciones,
         'paises': fetch_paises,
+        'areas': fetch_areas,
     })
 
     return {
         'email_options': results['email_options'],
         'secciones': results['secciones'],
         'paises': results['paises'],
+        'areas': results['areas'],
     }
 
 
@@ -2541,7 +2732,7 @@ def render_kpis(kpis: dict, prev_kpis: dict, modo: str = VISTA_COMPLETA):
     
     # Fila superior - Volumen
     st.markdown("##### 📊 Volumen de Producción")
-    if modo == VISTA_CREADORES:
+    if modo in VISTAS_POR_AUTOR:
         # Sin tarjeta de publicadores
         col1, col3, col4, col5, col6 = st.columns(5)
     else:
@@ -2553,7 +2744,7 @@ def render_kpis(kpis: dict, prev_kpis: dict, modo: str = VISTA_COMPLETA):
             f"{kpis['creadores_activos']:,}"
         ), unsafe_allow_html=True)
     
-    if modo != VISTA_CREADORES:
+    if modo not in VISTAS_POR_AUTOR:
         with col2:
             st.markdown(render_kpi_card(
                 "Publicadores", 
@@ -2622,7 +2813,7 @@ def render_kpis(kpis: dict, prev_kpis: dict, modo: str = VISTA_COMPLETA):
         ), unsafe_allow_html=True)
     
     # Leyenda explicativa
-    if modo == VISTA_CREADORES:
+    if modo in VISTAS_POR_AUTOR:
         texto_produccion = """
         **Volumen de Producción:**
         - **Creadores**: Personas distintas que crearon notas en el período, publicadas o no. En las notas de Scribnews el creador es quien exportó la nota a Arc. La tabla "Top Creadores" lista solo a quienes tienen notas publicadas en el período, por eso puede no coincidir con esta tarjeta
@@ -2652,13 +2843,26 @@ def render_kpis(kpis: dict, prev_kpis: dict, modo: str = VISTA_COMPLETA):
         """)
 
 
-def render_creadores_completo(top_creators: pd.DataFrame):
+def render_creadores_completo(top_creators: pd.DataFrame, modo: str = VISTA_CREADORES):
     """
-    Vista creadores: todos los creadores del período (no solo el top 10), con
+    Vistas por autor: todos los autores del período (no solo el top 10), con
     scroll y descarga completa. Incluye la fila del pseudo-autor de Scribnews.
     """
-    st.markdown('<div class="section-title">✍️ Top Creadores</div>', unsafe_allow_html=True)
-    st.markdown(f"""
+    if modo == VISTA_FIRMA:
+        st.markdown('<div class="section-title">✍️ Autores por firma</div>', unsafe_allow_html=True)
+        st.markdown(f"""
+        <p style='color: {GRIS_TEXTO}; font-size: 0.8rem;'>
+            Notas publicadas en el período, a nombre de quien las firma. Cada nota cuenta
+            una sola vez, así que la suma de la tabla da el total de notas publicadas.
+            Si la nota no tiene firma, o la firma no está en la tabla de equivalencias,
+            va a nombre de quien la creó en Arc. Las firmas que no son de la redacción
+            (columnistas, medios) aparecen como <b>firma externa</b>.
+        </p>
+        """, unsafe_allow_html=True)
+    else:
+        st.markdown('<div class="section-title">✍️ Top Creadores</div>', unsafe_allow_html=True)
+    if modo != VISTA_FIRMA:
+        st.markdown(f"""
         <p style='color: {GRIS_TEXTO}; font-size: 0.8rem;'>
             Notas publicadas en el período, a nombre de quien las creó. Cada nota cuenta
             una sola vez, así que la suma de la tabla da el total de notas publicadas.
@@ -2667,18 +2871,20 @@ def render_creadores_completo(top_creators: pd.DataFrame):
             <b>{NOMBRE_SCRIBNEWS_SIN_AUTOR}</b>, con el país del equipo de quien las
             guardó primero en Arc.
         </p>
-    """, unsafe_allow_html=True)
+        """, unsafe_allow_html=True)
 
     if top_creators.empty:
         st.info("No hay datos de creadores")
         return
 
     display_df = top_creators.copy()
-    display_df.columns = ['Creador', 'País', 'Notas']
+    display_df.columns = ['Autor' if modo == VISTA_FIRMA else 'Creador', 'País', 'Área', 'Notas']
     display_df['País'] = display_df['País'].fillna('').str.title()
+    display_df['Área'] = display_df['Área'].fillna('')
     st.dataframe(display_df, hide_index=True, use_container_width=True, height=350)
-    st.download_button("📥 Descargar todos los creadores (CSV)",
-                       csv_para_descarga(display_df), "infobae_creadores.csv",
+    st.download_button("📥 Descargar la tabla completa (CSV)",
+                       csv_para_descarga(display_df),
+                       "infobae_autores_firma.csv" if modo == VISTA_FIRMA else "infobae_creadores.csv",
                        "text/csv", key="download-creadores")
 
 
@@ -2686,8 +2892,8 @@ def render_creadores_completo(top_creators: pd.DataFrame):
 def render_impact_zone(top_publishers: pd.DataFrame, top_creators: pd.DataFrame, geo_df: pd.DataFrame, modo: str = VISTA_COMPLETA):
     """Renderiza la Zona de Impacto: Top Publicadores, Top Creadores y Datos geográficos."""
     
-    if modo == VISTA_CREADORES:
-        render_creadores_completo(top_creators)
+    if modo in VISTAS_POR_AUTOR:
+        render_creadores_completo(top_creators, modo)
         render_geo_zone(geo_df)
         return
 
@@ -2855,7 +3061,7 @@ def render_temporal_zone(client, start_date: str, end_date: str, email_filter: s
     
     # En la vista creadores arranca en "Notas Publicadas" (pedido de dic-2026)
     opciones = list(metric_options.keys())
-    indice = opciones.index('Notas Publicadas') if modo == VISTA_CREADORES else 0
+    indice = opciones.index('Notas Publicadas') if modo in VISTAS_POR_AUTOR else 0
     selected_metric = st.selectbox("Ver evolución de:", options=opciones, index=indice, key="temporal_metric")
     
     daily_data = load_daily_evolution(client, start_date, end_date, metric_options[selected_metric], email_filter, seccion_filter, pais_filter, modo)
@@ -3114,7 +3320,7 @@ def render_author_scatter(_client, start_date: str, end_date: str, email_filter:
             "Notas Publicadas": "published", 
             "Total Participación": "participated"
         }
-        if modo == VISTA_CREADORES:
+        if modo in VISTAS_POR_AUTOR:
             # La vista creadores no muestra publicadores
             metric_options = {"Notas Creadas": "created"}
         selected_metric = st.selectbox(
@@ -3144,9 +3350,11 @@ def render_author_scatter(_client, start_date: str, end_date: str, email_filter:
     
     # Cargar datos con el tipo seleccionado
     author_stats = load_author_productivity(_client, start_date, end_date, email_filter, seccion_filter, pais_filter, metric_type, modo)
-    if modo == VISTA_CREADORES and 'autor' in author_stats.columns:
+    if modo in VISTAS_POR_AUTOR and 'autor' in author_stats.columns:
         # El pseudo-autor de Scribnews no es una persona: fuera del gráfico
         author_stats = author_stats[~author_stats['autor'].astype(str).str.startswith(NOMBRE_SCRIBNEWS_SIN_AUTOR)]
+        # Las firmas externas tampoco: no son personas de la redacción
+        author_stats = author_stats[~author_stats['autor'].astype(str).str.endswith('(firma externa)')]
     
     if author_stats.empty:
         st.warning("No hay datos de autores disponibles para esta selección")
@@ -3290,13 +3498,13 @@ def render_data_grid(top_articles: pd.DataFrame, modo: str = VISTA_COMPLETA):
         st.warning("No hay datos para mostrar")
         return
     
-    if modo == VISTA_CREADORES:
+    if modo in VISTAS_POR_AUTOR:
         st.caption(f"Todas las notas publicadas en el período ({len(top_articles):,}".replace(",", ".")
                    + "), ordenadas por sesiones. La descarga trae la lista completa.")
 
     # Preparar DataFrame para mostrar
     display_df = top_articles.copy()
-    if modo == VISTA_CREADORES:
+    if modo in VISTAS_POR_AUTOR:
         display_df = display_df.drop(columns=['publicador'], errors='ignore')
         if 'creador' in display_df.columns:
             display_df['creador'] = display_df['creador'].map(nombre_autor)
@@ -3307,6 +3515,7 @@ def render_data_grid(top_articles: pd.DataFrame, modo: str = VISTA_COMPLETA):
         'titulo': 'Título',
         'seccion': 'Sección',
         'creador': 'Creador',
+        'area': 'Área',
         'publicador': 'Publicador',
         'fuente': 'Fuente',
         'visitas': 'Sesiones',
@@ -3317,7 +3526,7 @@ def render_data_grid(top_articles: pd.DataFrame, modo: str = VISTA_COMPLETA):
     })
     
     # Reordenar columnas
-    cols_order = ['Título', 'Sección', 'Creador', 'Publicador', 'Fuente', 'Pal. Título', 'Pal. Body', 'Sesiones', 'Pageviews', 'Scroll', 'URL']
+    cols_order = ['Título', 'Sección', 'Creador', 'Área', 'Publicador', 'Fuente', 'Pal. Título', 'Pal. Body', 'Sesiones', 'Pageviews', 'Scroll', 'URL']
     display_df = display_df[[c for c in cols_order if c in display_df.columns]]
 
     # La descarga lleva los números sin formato (el scroll, en porcentaje)
@@ -3358,6 +3567,7 @@ def render_data_grid(top_articles: pd.DataFrame, modo: str = VISTA_COMPLETA):
         ),
         "Sección": st.column_config.TextColumn("Sección", width="small"),
         "Creador": st.column_config.TextColumn("Creador", width="medium", help="Email del creador del artículo"),
+        "Área": st.column_config.TextColumn("Área", width="small", help="Área según el listado de RRHH"),
         "Publicador": st.column_config.TextColumn("Publicador", width="medium", help="Email de quien publicó el artículo"),
         "Fuente": st.column_config.TextColumn("Fuente", width="small", help="Sistema de producción (Composer/Scribnews)"),
         "Pal. Título": st.column_config.TextColumn("Pal. Título", width="small", help="Cantidad de palabras en el título"),
@@ -3380,17 +3590,43 @@ def render_data_grid(top_articles: pd.DataFrame, modo: str = VISTA_COMPLETA):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def main():
-    # Vista: la de creadores es la principal. La original (creadores y
-    # publicadores) queda accesible con ?vista=completa.
-    modo = VISTA_COMPLETA if st.query_params.get("vista") == "completa" else VISTA_CREADORES
-    subtitulo = ("Productividad por creador" if modo == VISTA_CREADORES
-                 else "Dashboard de Productividad e Impacto Editorial")
+    # Vista: la de firma es la principal (dic-2026, pedido de Natalia: cuenta
+    # quien firma la nota). La de creadores (quien la creó en Arc) queda como
+    # segunda pestaña. La original (creadores y publicadores) sigue accesible
+    # con ?vista=completa.
+    vista_param = st.query_params.get("vista")
+    if vista_param == "completa":
+        modo = VISTA_COMPLETA
+    elif vista_param == "creadores":
+        modo = VISTA_CREADORES
+    else:
+        modo = VISTA_FIRMA
+    subtitulo = {
+        VISTA_FIRMA: "Productividad por firma",
+        VISTA_CREADORES: "Productividad por creador en Arc",
+    }.get(modo, "Dashboard de Productividad e Impacto Editorial")
 
     # Header
     st.markdown(f'''
         <h1 class="main-header">📰 <span class="orange">INFOBAE</span> Centro de Control Editorial</h1>
         <p class="subtitle">{subtitulo}</p>
     ''', unsafe_allow_html=True)
+
+    if modo in VISTAS_POR_AUTOR:
+        etiquetas = {VISTA_FIRMA: "✍️ Por firma", VISTA_CREADORES: "🛠️ Por creador en Arc"}
+        elegida = st.radio(
+            "Vista", options=list(etiquetas), index=list(etiquetas).index(modo),
+            format_func=etiquetas.get, horizontal=True, label_visibility="collapsed",
+            key="selector_vista",
+            help=("Por firma: cada nota cuenta para quien la firma. Si la firma no "
+                  "está en la tabla de equivalencias, para quien la creó en Arc. "
+                  "Por creador en Arc: cada nota cuenta para quien la creó."))
+        if elegida != modo:
+            if elegida == VISTA_FIRMA:
+                st.query_params.clear()
+            else:
+                st.query_params["vista"] = "creadores"
+            st.rerun()
     
     # Sidebar
     with st.sidebar:
@@ -3426,7 +3662,7 @@ def main():
                                  help="Informe del mes cerrado, listo para compartir")
                 except Exception:
                     pass
-            if modo == VISTA_COMPLETA and st.button("⬅️ Volver a la vista de creadores"):
+            if modo == VISTA_COMPLETA and st.button("⬅️ Volver a la vista principal"):
                 st.query_params.clear()
                 st.rerun()
         else:
@@ -3467,7 +3703,7 @@ def main():
         # Dropdown de Creador/Publicador (muestra nombre, filtra por email)
         email_display_options = ["Todos"] + list(filter_options['email_options'].keys())
         selected_display_name = st.selectbox(
-            "Creador" if modo == VISTA_CREADORES else "Creador/Publicador", 
+            {VISTA_FIRMA: "Autor (firma)", VISTA_CREADORES: "Creador"}.get(modo, "Creador/Publicador"),
             options=email_display_options,
             index=0, 
             key="email_filter"
@@ -3481,15 +3717,33 @@ def main():
             options=pais_options,
             index=0,
             key="pais_filter",
-            help=("Filtra por el país de quien creó la nota (en Scribnews, de quien "
+            help=("Filtra por el país de quien firma la nota (si la firma no está "
+                  "en la tabla de equivalencias, de quien la creó en Arc). Las firmas "
+                  "externas no tienen país."
+                  if modo == VISTA_FIRMA else
+                  "Filtra por el país de quien creó la nota (en Scribnews, de quien "
                   "la exportó a Arc). Una nota creada en México y publicada por un "
                   "editor de Argentina cuenta para México."
-                  if modo == VISTA_CREADORES else
+                  if modo in VISTAS_POR_AUTOR else
                   "Filtra por el país de quien creó la nota (o de quien hizo el "
                   "primer guardado, si la nota viene de Scribnews). Una nota creada "
                   "en México y publicada por un editor de Argentina cuenta para México.")
         )
         
+        # Filtro por área (listado de RRHH), solo en las vistas por autor
+        selected_area = "Todas"
+        if modo in VISTAS_POR_AUTOR:
+            area_options = (["Todas"] + filter_options.get('areas', [])
+                            + ([AREA_FIRMA_EXTERNA] if modo == VISTA_FIRMA else []) + [SIN_AREA])
+            selected_area = st.selectbox(
+                "Área del autor",
+                options=area_options,
+                index=0,
+                key="area_filter",
+                help=("Área según el listado de RRHH, de la persona a la que se "
+                      "atribuye la nota. \"Sin área\": personas de la tabla de "
+                      "autores que no están en ese listado."))
+
         selected_section = st.selectbox(
             "Sección", 
             options=["Todas"] + filter_options['secciones'],
@@ -3508,7 +3762,9 @@ def main():
     else:
         email_filter = None
     seccion_filter = sql_safe(selected_section) if selected_section != "Todas" else None
-    pais_filter = sql_safe(selected_pais) if selected_pais != "Todos" else None
+    pais_filter = combinar_filtro_autor(
+        sql_safe(selected_pais) if selected_pais != "Todos" else None,
+        sql_safe(selected_area) if selected_area != "Todas" else None)
     
     # Cargar datos optimizados (con filtros aplicados).
     # Ninguno de estos bloques depende del resultado de otro, así que se lanzan
@@ -3518,11 +3774,11 @@ def main():
             'kpis': lambda: load_kpis(client, start_str, end_str, email_filter, seccion_filter, pais_filter, modo),
             'prev_kpis': lambda: load_previous_kpis(client, start_str, end_str, email_filter, seccion_filter, pais_filter, modo),
             # La vista creadores no muestra publicadores
-            'top_publishers': ((lambda: pd.DataFrame()) if modo == VISTA_CREADORES else
+            'top_publishers': ((lambda: pd.DataFrame()) if modo in VISTAS_POR_AUTOR else
                                (lambda: load_top_publishers(client, start_str, end_str, 10, email_filter, seccion_filter, pais_filter, modo))),
             # Vista creadores: todos los creadores (limit None), con scroll y descarga
             'top_creators': lambda: load_top_creators(client, start_str, end_str,
-                                                      None if modo == VISTA_CREADORES else 10,
+                                                      None if modo in VISTAS_POR_AUTOR else 10,
                                                       email_filter, seccion_filter, pais_filter, modo),
             'geo_df': lambda: load_geo_data(client, start_str, end_str, email_filter, seccion_filter, pais_filter, modo),
             'section_stats': lambda: load_section_stats(client, start_str, end_str, email_filter, seccion_filter, pais_filter, modo),
